@@ -877,6 +877,17 @@ class RequestResponseLoggerTests(unittest.TestCase):
         self.assertEqual(decoded["choices"][0]["finish_reason"], "stop")
         self.assertEqual(decoded["usage"]["total_tokens"], 5)
 
+    def test_stream_lines_are_split_only_on_cr_and_lf(self) -> None:
+        text = "a\u2028b\u0085c\u2029d"
+        body = (
+            'data: {"choices":[{"index":0,"delta":{"content":"' + text + '"}}]}\r\n\r\n'
+            "data: [DONE]\r\n\r\n"
+        )
+        decoded = decode_response_body(body.encode(), "text/event-stream")
+        self.assertEqual(decoded["chunks"], 1)
+        self.assertTrue(decoded["done"])
+        self.assertEqual(decoded["choices"][0]["message"]["content"], text)
+
     def test_existing_stream_logs_are_decoded_before_compaction(self) -> None:
         sse = (
             'data: {"choices":[{"index":0,"delta":{"role":"assistant","content":"hello "}}]}\n\n'

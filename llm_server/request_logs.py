@@ -566,7 +566,9 @@ def _sse_data_events(text: str) -> list[str]:
             events.append("\n".join(data_lines))
             data_lines.clear()
 
-    for raw_line in text.splitlines():
+    # SSE lines end with CR, LF or CRLF only; str.splitlines() would also split on
+    # U+2028 and similar characters that may appear raw inside JSON strings.
+    for raw_line in re.split(r"\r\n|\r|\n", text):
         line = raw_line.rstrip("\r")
         if not line:
             flush()
