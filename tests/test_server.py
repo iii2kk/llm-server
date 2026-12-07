@@ -26,6 +26,7 @@ from starlette.requests import Request
 
 import server
 from llm_server import backend as backend_module
+from llm_server.command import optional_int
 from llm_server import openai_api
 from llm_server.engines import EngineDef, build_engine_launch, load_engines
 from llm_server.request_logs import (
@@ -1204,6 +1205,7 @@ class FakeProcessTestCase(unittest.IsolatedAsyncioTestCase):
         }
 
     def _fake_llama_command(self, settings, *, model, port, llama_bin_dir=None):
+        optional_int(settings, "ctx_size")  # validate like the real command builder
         args = self.fake_args[model.name]
         if args and args[0].startswith("/"):
             return list(args)
@@ -1867,6 +1869,33 @@ class ExclusiveStartTests(FakeProcessTestCase):
         await self.start_ready("chat.gguf")
         self.assertFalse(big.is_active())
         self.assertTrue(gguf.is_running())
+
+    async def test_invalid_settings_do_not_stop_running_models(self) -> None:
+        self.add_fake_engine("big", exclusive=True)
+        self.add_fake_model("chat.gguf")
+        big = await self.start_ready("big")
+        bad = {"model": "chat.gguf", "ctx_size": "abc"}
+
+        response = await server.api_start(make_request("/api/start", bad), None)
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(big.is_running())
+
+        self.registry.saved_settings["chat.gguf"] = dict(bad)
+        response = await server.chat_completions(
+            make_request("/v1/chat/completions", {"model": "chat.gguf", "messages": []}), None
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response_json(response)["error"]["code"], "invalid_backend_settings")
+        self.assertTrue(big.is_running())
+        del self.registry.saved_settings["chat.gguf"]
+
+        chat = await self.start_ready("chat.gguf")
+        self.assertFalse(big.is_active())
+        pgid = chat.pgid
+        response = await server.api_restart(make_request("/api/restart", bad), None)
+        self.assertEqual(response.status_code, 400)
+        self.assertTrue(chat.is_running())
+        self.assertEqual(chat.pgid, pgid)
 
     async def test_exclusive_start_waits_for_reaping(self) -> None:
         self.add_fake_engine("orphan", "--parent-exit-after-ready", "2", "--child", "stubborn")

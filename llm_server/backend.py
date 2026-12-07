@@ -201,6 +201,12 @@ class BackendInstance:
             "command": self.command,
         }
 
+    def validate_launch(self, settings: dict[str, Any]) -> None:
+        """Raise ValueError for settings that cannot be launched, before anything is stopped."""
+        if self.engine is None:
+            _backend_id, llama_bin_dir = resolve_llama_backend(settings.get("backend"))
+            build_llama_command(settings, model=self.model_path, port=0, llama_bin_dir=llama_bin_dir)
+
     async def spawn(self, settings: dict[str, Any], port: int) -> asyncio.subprocess.Process:
         if self.engine is not None:
             command, env = build_engine_launch(self.engine, port)
@@ -496,6 +502,7 @@ class BackendRegistry:
         if normalized_settings["effective_mode"] == "rerank":
             raise ValueError("rerank models are detected but /v1/rerank is not supported")
         instance = await self._instance_for(model_id, model_path, engine)
+        instance.validate_launch(normalized_settings)
         async with self._process_lock:
             spawned = await self._spawn_locked(instance, normalized_settings, conflict_if_running)
         if isinstance(spawned, JSONResponse):
@@ -508,6 +515,7 @@ class BackendRegistry:
         if normalized_settings["effective_mode"] == "rerank":
             raise ValueError("rerank models are detected but /v1/rerank is not supported")
         instance = await self._instance_for(model_id, model_path, engine)
+        instance.validate_launch(normalized_settings)
         async with self._process_lock:
             await self._stop_locked(instance)
             spawned = await self._spawn_locked(instance, normalized_settings, True)
@@ -690,6 +698,7 @@ class BackendRegistry:
                         engine,
                         dict(self.saved_settings.get(model_id, {"model": model_id})),
                     )
+                    instance.validate_launch(settings)
                 except ValueError as exc:
                     return None, openai_error_response(
                         str(exc),
