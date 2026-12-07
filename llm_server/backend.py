@@ -523,7 +523,7 @@ class BackendRegistry:
             if other is not instance and other.is_active() and (instance.exclusive or other.exclusive):
                 await self._stop_locked(other)
 
-        port =self._allocate_port_locked(ENGINE_HOST if instance.engine is not None else BACKEND_HOST)
+        port = self._allocate_port_locked(ENGINE_HOST if instance.engine is not None else BACKEND_HOST)
         return await instance.spawn(settings, port), True
 
     async def _finish_start(
