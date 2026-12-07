@@ -64,21 +64,167 @@ def _log_exchange(
     )
 
 
-@router.post("/v1/chat/completions", response_model=None)
-async def chat_completions(request: Request, authorization: str | None = Header(default=None)):
-    request_id = str(uuid.uuid4())
-    started_at = time.time()
+async def _read_json_object(
+    request: Request,
+    authorization: str | None,
+) -> tuple[dict[str, Any] | None, JSONResponse | None]:
     auth_error = require_auth(authorization)
     if auth_error:
-        return auth_error
+        return None, auth_error
 
     try:
         payload = await request.json()
     except json.JSONDecodeError:
-        return openai_error_response("Request body must be valid JSON", code="invalid_json")
+        return None, openai_error_response("Request body must be valid JSON", code="invalid_json")
 
     if not isinstance(payload, dict):
-        return openai_error_response("Request body must be a JSON object", code="invalid_json")
+        return None, openai_error_response("Request body must be a JSON object", code="invalid_json")
+    return payload, None
+
+
+async def _forward(
+    request: Request,
+    instance: Any,
+    payload: dict[str, Any],
+    *,
+    endpoint: str,
+    request_id: str,
+    started_at: float,
+):
+    backend_url = instance.backend_url
+    model_id = instance.model_id
+    logged_request_payload = copy.deepcopy(payload)
+    stream = bool(payload.get("stream", False))
+    backend_endpoint = f"{backend_url}{endpoint}"
+
+    def log_exchange(status_code: int, response_body: Any, error: str | None = None) -> None:
+        _log_exchange(
+            request_id=request_id,
+            endpoint=endpoint,
+            model_id=model_id,
+            request_payload=logged_request_payload,
+            status_code=status_code,
+            response_body=response_body,
+            started_at=started_at,
+            stream=stream,
+            error=error,
+        )
+
+    def connection_error_response(exc: httpx.HTTPError) -> JSONResponse:
+        if isinstance(exc, httpx.ConnectError):
+            error_response = openai_error_response(
+                f"Could not connect to llama-server at {backend_url}",
+                status_code=503,
+                error_type="backend_connection_error",
+                code="backend_unavailable",
+            )
+            error = "backend_connect_error"
+        else:
+            error_response = openai_error_response(
+                f"Backend request failed: {exc}",
+                status_code=502,
+                error_type="backend_error",
+                code="backend_error",
+            )
+            error = str(exc)
+        log_exchange(error_response.status_code, _json_response_body(error_response), error)
+        return error_response
+
+    def error_status_response(status_code: int, body: bytes) -> JSONResponse:
+        error_response = backend_error_response(status_code, body)
+        log_exchange(error_response.status_code, _json_response_body(error_response), "backend_error_response")
+        return error_response
+
+    if not stream:
+        try:
+            async with httpx.AsyncClient(timeout=None) as client:
+                response = await client.post(backend_endpoint, json=payload, headers=forward_headers(request))
+        except httpx.HTTPError as exc:
+            return connection_error_response(exc)
+
+        if response.status_code >= 400:
+            return error_status_response(response.status_code, response.content)
+        try:
+            response_json = response.json()
+        except json.JSONDecodeError:
+            error_response = openai_error_response(
+                "Backend returned a non-JSON response",
+                status_code=502,
+                error_type="backend_error",
+                code="backend_non_json_response",
+            )
+            log_exchange(
+                error_response.status_code,
+                {
+                    "proxy_error": _json_response_body(error_response),
+                    "backend_body": decode_response_body(
+                        response.content,
+                        response.headers.get("content-type"),
+                    ),
+                },
+                "backend_non_json_response",
+            )
+            return error_response
+        log_exchange(response.status_code, response_json)
+        return JSONResponse(status_code=response.status_code, content=response_json)
+
+    client = httpx.AsyncClient(timeout=None)
+    try:
+        backend_request = client.build_request(
+            "POST",
+            backend_endpoint,
+            json=payload,
+            headers=forward_headers(request),
+        )
+        backend_response = await client.send(backend_request, stream=True)
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        return connection_error_response(exc)
+
+    if backend_response.status_code >= 400:
+        body = await backend_response.aread()
+        await backend_response.aclose()
+        await client.aclose()
+        return error_status_response(backend_response.status_code, body)
+
+    media_type = backend_response.headers.get("content-type", "text/event-stream")
+
+    async def stream_backend() -> Any:
+        chunks: list[bytes] = []
+        stream_error: str | None = None
+        try:
+            async for chunk in backend_response.aiter_raw():
+                chunks.append(chunk)
+                yield chunk
+        except asyncio.CancelledError:
+            stream_error = "client_disconnected"
+            raise
+        except Exception as exc:
+            stream_error = str(exc)
+            raise
+        finally:
+            log_exchange(
+                backend_response.status_code,
+                decode_response_body(b"".join(chunks), media_type),
+                stream_error,
+            )
+            await backend_response.aclose()
+            await client.aclose()
+
+    return StreamingResponse(
+        stream_backend(),
+        status_code=backend_response.status_code,
+        media_type=media_type,
+    )
+
+
+@router.post("/v1/chat/completions", response_model=None)
+async def chat_completions(request: Request, authorization: str | None = Header(default=None)):
+    request_id = str(uuid.uuid4())
+    started_at = time.time()
+    payload, error = await _read_json_object(request, authorization)
+    if error:
+        return error
 
     uses_grammar = bool(payload.get("grammar") or payload.get("grammar_file"))
     grammar_error = expand_grammar_file(payload)
@@ -98,226 +244,23 @@ async def chat_completions(request: Request, authorization: str | None = Header(
             code="backend_unavailable",
         )
     payload["model"] = instance.model_id
-    logged_request_payload = copy.deepcopy(payload)
-
-    stream = bool(payload.get("stream", False))
-    backend_endpoint = f"{instance.backend_url}/v1/chat/completions"
-
-    if not stream:
-        try:
-            async with httpx.AsyncClient(timeout=None) as client:
-                response = await client.post(backend_endpoint, json=payload, headers=forward_headers(request))
-        except httpx.ConnectError:
-            error_response = openai_error_response(
-                f"Could not connect to llama-server at {instance.backend_url}",
-                status_code=503,
-                error_type="backend_connection_error",
-                code="backend_unavailable",
-            )
-            _log_exchange(
-                request_id=request_id,
-                endpoint="/v1/chat/completions",
-                model_id=instance.model_id,
-                request_payload=logged_request_payload,
-                status_code=error_response.status_code,
-                response_body=_json_response_body(error_response),
-                started_at=started_at,
-                stream=False,
-                error="backend_connect_error",
-            )
-            return error_response
-        except httpx.HTTPError as exc:
-            error_response = openai_error_response(
-                f"Backend request failed: {exc}",
-                status_code=502,
-                error_type="backend_error",
-                code="backend_error",
-            )
-            _log_exchange(
-                request_id=request_id,
-                endpoint="/v1/chat/completions",
-                model_id=instance.model_id,
-                request_payload=logged_request_payload,
-                status_code=error_response.status_code,
-                response_body=_json_response_body(error_response),
-                started_at=started_at,
-                stream=False,
-                error=str(exc),
-            )
-            return error_response
-
-        if response.status_code >= 400:
-            error_response = backend_error_response(response.status_code, response.content)
-            _log_exchange(
-                request_id=request_id,
-                endpoint="/v1/chat/completions",
-                model_id=instance.model_id,
-                request_payload=logged_request_payload,
-                status_code=error_response.status_code,
-                response_body=_json_response_body(error_response),
-                started_at=started_at,
-                stream=False,
-                error="backend_error_response",
-            )
-            return error_response
-        try:
-            response_json = response.json()
-        except json.JSONDecodeError:
-            error_response = openai_error_response(
-                "Backend returned a non-JSON response",
-                status_code=502,
-                error_type="backend_error",
-                code="backend_non_json_response",
-            )
-            _log_exchange(
-                request_id=request_id,
-                endpoint="/v1/chat/completions",
-                model_id=instance.model_id,
-                request_payload=logged_request_payload,
-                status_code=error_response.status_code,
-                response_body={
-                    "proxy_error": _json_response_body(error_response),
-                    "backend_body": decode_response_body(
-                        response.content,
-                        response.headers.get("content-type"),
-                    ),
-                },
-                started_at=started_at,
-                stream=False,
-                error="backend_non_json_response",
-            )
-            return error_response
-        _log_exchange(
-            request_id=request_id,
-            endpoint="/v1/chat/completions",
-            model_id=instance.model_id,
-            request_payload=logged_request_payload,
-            status_code=response.status_code,
-            response_body=response_json,
-            started_at=started_at,
-            stream=False,
-        )
-        return JSONResponse(status_code=response.status_code, content=response_json)
-
-    client = httpx.AsyncClient(timeout=None)
-    try:
-        backend_request = client.build_request(
-            "POST",
-            backend_endpoint,
-            json=payload,
-            headers=forward_headers(request),
-        )
-        backend_response = await client.send(backend_request, stream=True)
-    except httpx.ConnectError:
-        await client.aclose()
-        error_response = openai_error_response(
-            f"Could not connect to llama-server at {instance.backend_url}",
-            status_code=503,
-            error_type="backend_connection_error",
-            code="backend_unavailable",
-        )
-        _log_exchange(
-            request_id=request_id,
-            endpoint="/v1/chat/completions",
-            model_id=instance.model_id,
-            request_payload=logged_request_payload,
-            status_code=error_response.status_code,
-            response_body=_json_response_body(error_response),
-            started_at=started_at,
-            stream=True,
-            error="backend_connect_error",
-        )
-        return error_response
-    except httpx.HTTPError as exc:
-        await client.aclose()
-        error_response = openai_error_response(
-            f"Backend request failed: {exc}",
-            status_code=502,
-            error_type="backend_error",
-            code="backend_error",
-        )
-        _log_exchange(
-            request_id=request_id,
-            endpoint="/v1/chat/completions",
-            model_id=instance.model_id,
-            request_payload=logged_request_payload,
-            status_code=error_response.status_code,
-            response_body=_json_response_body(error_response),
-            started_at=started_at,
-            stream=True,
-            error=str(exc),
-        )
-        return error_response
-
-    if backend_response.status_code >= 400:
-        body = await backend_response.aread()
-        await backend_response.aclose()
-        await client.aclose()
-        error_response = backend_error_response(backend_response.status_code, body)
-        _log_exchange(
-            request_id=request_id,
-            endpoint="/v1/chat/completions",
-            model_id=instance.model_id,
-            request_payload=logged_request_payload,
-            status_code=error_response.status_code,
-            response_body=_json_response_body(error_response),
-            started_at=started_at,
-            stream=True,
-            error="backend_error_response",
-        )
-        return error_response
-
-    async def stream_backend() -> Any:
-        chunks: list[bytes] = []
-        stream_error: str | None = None
-        try:
-            async for chunk in backend_response.aiter_raw():
-                chunks.append(chunk)
-                yield chunk
-        except asyncio.CancelledError:
-            stream_error = "client_disconnected"
-            raise
-        except Exception as exc:
-            stream_error = str(exc)
-            raise
-        finally:
-            media_type = backend_response.headers.get("content-type", "text/event-stream")
-            _log_exchange(
-                request_id=request_id,
-                endpoint="/v1/chat/completions",
-                model_id=instance.model_id,
-                request_payload=logged_request_payload,
-                status_code=backend_response.status_code,
-                response_body=decode_response_body(b"".join(chunks), media_type),
-                started_at=started_at,
-                stream=True,
-                error=stream_error,
-            )
-            await backend_response.aclose()
-            await client.aclose()
-
-    media_type = backend_response.headers.get("content-type", "text/event-stream")
-    return StreamingResponse(
-        stream_backend(),
-        status_code=backend_response.status_code,
-        media_type=media_type,
+    return await _forward(
+        request,
+        instance,
+        payload,
+        endpoint="/v1/chat/completions",
+        request_id=request_id,
+        started_at=started_at,
     )
 
 
-@router.post("/v1/embeddings")
-async def embeddings(request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
+@router.post("/v1/embeddings", response_model=None)
+async def embeddings(request: Request, authorization: str | None = Header(default=None)):
     request_id = str(uuid.uuid4())
     started_at = time.time()
-    auth_error = require_auth(authorization)
-    if auth_error:
-        return auth_error
-
-    try:
-        payload = await request.json()
-    except json.JSONDecodeError:
-        return openai_error_response("Request body must be valid JSON", code="invalid_json")
-    if not isinstance(payload, dict):
-        return openai_error_response("Request body must be a JSON object", code="invalid_json")
+    payload, error = await _read_json_object(request, authorization)
+    if error:
+        return error
     if "dimensions" in payload:
         return openai_error_response(
             "dimensions is not supported by this llama-server",
@@ -342,106 +285,14 @@ async def embeddings(request: Request, authorization: str | None = Header(defaul
             code="backend_unavailable",
         )
     payload["model"] = instance.model_id
-    logged_request_payload = copy.deepcopy(payload)
-
-    try:
-        async with httpx.AsyncClient(timeout=None) as client:
-            response = await client.post(
-                f"{instance.backend_url}/v1/embeddings",
-                json=payload,
-                headers=forward_headers(request),
-            )
-    except httpx.ConnectError:
-        error_response = openai_error_response(
-            f"Could not connect to llama-server at {instance.backend_url}",
-            status_code=503,
-            error_type="backend_connection_error",
-            code="backend_unavailable",
-        )
-        _log_exchange(
-            request_id=request_id,
-            endpoint="/v1/embeddings",
-            model_id=instance.model_id,
-            request_payload=logged_request_payload,
-            status_code=error_response.status_code,
-            response_body=_json_response_body(error_response),
-            started_at=started_at,
-            stream=False,
-            error="backend_connect_error",
-        )
-        return error_response
-    except httpx.HTTPError as exc:
-        error_response = openai_error_response(
-            f"Backend request failed: {exc}",
-            status_code=502,
-            error_type="backend_error",
-            code="backend_error",
-        )
-        _log_exchange(
-            request_id=request_id,
-            endpoint="/v1/embeddings",
-            model_id=instance.model_id,
-            request_payload=logged_request_payload,
-            status_code=error_response.status_code,
-            response_body=_json_response_body(error_response),
-            started_at=started_at,
-            stream=False,
-            error=str(exc),
-        )
-        return error_response
-
-    if response.status_code >= 400:
-        error_response = backend_error_response(response.status_code, response.content)
-        _log_exchange(
-            request_id=request_id,
-            endpoint="/v1/embeddings",
-            model_id=instance.model_id,
-            request_payload=logged_request_payload,
-            status_code=error_response.status_code,
-            response_body=_json_response_body(error_response),
-            started_at=started_at,
-            stream=False,
-            error="backend_error_response",
-        )
-        return error_response
-    try:
-        response_json = response.json()
-    except json.JSONDecodeError:
-        error_response = openai_error_response(
-            "Backend returned a non-JSON response",
-            status_code=502,
-            error_type="backend_error",
-            code="backend_non_json_response",
-        )
-        _log_exchange(
-            request_id=request_id,
-            endpoint="/v1/embeddings",
-            model_id=instance.model_id,
-            request_payload=logged_request_payload,
-            status_code=error_response.status_code,
-            response_body={
-                "proxy_error": _json_response_body(error_response),
-                "backend_body": decode_response_body(
-                    response.content,
-                    response.headers.get("content-type"),
-                ),
-            },
-            started_at=started_at,
-            stream=False,
-            error="backend_non_json_response",
-        )
-        return error_response
-    _log_exchange(
-        request_id=request_id,
+    return await _forward(
+        request,
+        instance,
+        payload,
         endpoint="/v1/embeddings",
-        model_id=instance.model_id,
-        request_payload=logged_request_payload,
-        status_code=response.status_code,
-        response_body=response_json,
+        request_id=request_id,
         started_at=started_at,
-        stream=False,
     )
-    return JSONResponse(status_code=response.status_code, content=response_json)
 
 
 @router.get("/v1/models")
