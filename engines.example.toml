@@ -1,0 +1,39 @@
+# External inference engines served through this proxy.
+# Copy to engines.toml (ignored by git) and adjust the paths.
+#
+# Table name = model ID used by the API and the Web UI. Use the engine's own
+# model name (Maya / Strata: "model_name" in the config JSON); the proxy
+# rewrites the request "model" to this ID before forwarding.
+# {host} is always 127.0.0.1 and {port} is a free port chosen by the proxy.
+# Always pass {host} to the engine: some engines listen on 0.0.0.0 otherwise.
+
+[engines.my-yasakani-model]
+label   = "My YASAKANI model"
+command = ["/home/user/work/yasakani/launch.sh"]
+env     = { HOST = "{host}", PORT = "{port}", YASAKANI_API_KEY = "" }
+load_timeout = 600
+exclusive    = true
+
+[engines."my-strata-model"]
+label   = "My Strata model"
+cwd     = "/home/user/work/Strata"
+command = ["/home/user/work/Strata/.venv/bin/python",
+           "/home/user/work/Strata/terminal/serve/server.py",
+           "--engine", "strata",
+           "--config", "/home/user/work/Strata/strata-config.json",
+           "--host", "{host}", "--port", "{port}"]
+aliases = ["strata"]
+load_timeout = 900
+exclusive    = true
+
+[engines."my-maya-model"]
+label   = "My Maya model"
+cwd     = "/home/user/work/project-maya"
+command = ["/home/user/work/project-maya/.venv/bin/python",
+           "/home/user/work/project-maya/serve/server.py",
+           "--engine", "maya",
+           "--config", "/home/user/work/project-maya/maya-config.json",
+           "--host", "{host}", "--port", "{port}"]
+aliases = ["maya"]
+load_timeout = 900
+exclusive    = true

@@ -56,7 +56,9 @@ if DEFAULT_LLAMA_BACKEND not in LLAMA_BIN_DIRS:
     DEFAULT_LLAMA_BACKEND = next(iter(LLAMA_BIN_DIRS), "")
 # GGUF models are only served when a llama-server binary is available.
 MODEL_DIR = Path(required_env("MODEL_DIR")).expanduser() if LLAMA_BIN_DIRS else None
-ENGINES_FILE = Path(os.getenv("ENGINES_FILE", str(BASE_DIR / "engines.toml"))).expanduser()
+ENGINES_FILE = Path(os.getenv("ENGINES_FILE", "").strip() or "engines.toml").expanduser()
+if not ENGINES_FILE.is_absolute():
+    ENGINES_FILE = BASE_DIR / ENGINES_FILE
 ENGINE_HOST = "127.0.0.1"
 BACKEND_HOST = os.getenv("BACKEND_HOST", "127.0.0.1")
 BACKEND_PORT = int(os.getenv("BACKEND_PORT", "8080"))

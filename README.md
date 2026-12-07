@@ -1,6 +1,6 @@
-# llama.cpp OpenAI互換プロキシ
+# ローカルLLM OpenAI互換プロキシ
 
-FastAPIで動く、`llama.cpp` の `llama-server` 管理つきOpenAI互換プロキシです。Web UIからGGUFモデルを複数起動し、OpenAI API互換クライアントから `http://localhost:8000/v1/chat/completions` と `http://localhost:8000/v1/embeddings` を利用できます。
+FastAPIで動く、ローカル推論サーバーの起動管理つきOpenAI互換プロキシです。`llama.cpp` の `llama-server` で動かすGGUFモデルに加えて、`engines.toml` に起動コマンドを登録した外部エンジン（Maya / Strata / YASAKANI など）も同じ一覧・同じAPIで扱えます。Web UIからモデルを起動し、OpenAI API互換クライアントから `http://localhost:8000/v1/chat/completions` と `http://localhost:8000/v1/embeddings` を利用できます。Anthropic Messages API（`/v1/messages`）と OpenAI Responses API（`/v1/responses`）も転送します。
 
 ## セットアップ
 
@@ -10,7 +10,7 @@ uv sync
 ```
 
 必要に応じて `.env` を編集します。
-`MODEL_DIR` と、少なくとも1つの利用可能な `LLAMA_BIN_DIR_CUDA`、`LLAMA_BIN_DIR_VULKAN`、`LLAMA_BIN_DIR_ROCM`、`LLAMA_BIN_DIR_ROCM_FASTMTP`、または互換設定の `LLAMA_BIN_DIR` が必要です。各パスには、llama.cppのビルドディレクトリ（例: `build-cuda`）またはその `bin` ディレクトリを指定できます。
+GGUFモデルを使う場合は、`MODEL_DIR` と、少なくとも1つの利用可能な `LLAMA_BIN_DIR_CUDA`、`LLAMA_BIN_DIR_VULKAN`、`LLAMA_BIN_DIR_ROCM`、`LLAMA_BIN_DIR_ROCM_FASTMTP`、または互換設定の `LLAMA_BIN_DIR` が必要です。各パスには、llama.cppのビルドディレクトリ（例: `build-cuda`）またはその `bin` ディレクトリを指定できます。外部エンジンだけを使う場合は、これらを空欄にして `engines.toml` だけを用意できます（[外部エンジン](#外部エンジンenginestoml)）。
 
 ```env
 LLAMA_BIN_DIR_CUDA=/home/user/llama.cpp/build-cuda
@@ -29,14 +29,17 @@ MODEL_LOAD_TIMEOUT_SECONDS=60
 REQUEST_RESPONSE_LOG_DIR=.llm-server/request-logs
 REQUEST_RESPONSE_LOG_RETENTION_DAYS=7
 MODEL_STARTUP_FILE=
+ENGINES_FILE=
 PROXY_API_KEY=
 ```
 
-未設定のbackend、および指定先に実行可能な `llama-server` がないbackendはWeb UIの選択肢から除外されます。そのため、ROCmを導入していないPCではROCm関連の値を空欄にできます。利用可能なbackendが1つもない場合だけ、設定エラーとして起動を中止します。
+未設定のbackend、および指定先に実行可能な `llama-server` がないbackendはWeb UIの選択肢から除外されます。そのため、ROCmを導入していないPCではROCm関連の値を空欄にできます。利用可能な `llama-server` が1つもなく、`engines.toml` にエンジンも無い場合だけ、設定エラーとして起動を中止します。`llama-server` が1つも無いときは `MODEL_DIR` は使いません。
 
-`PROXY_API_KEY` を設定した場合は、Web UIの「Proxy API Key」に同じ値を入力してください。APIクライアントも `Authorization: Bearer <key>` が必要になります。
+`ENGINES_FILE` は外部エンジン定義ファイルのパスです。空欄ではプロジェクト直下の `engines.toml` を使います。相対パスはプロジェクトルートから解決されます。
 
-`max_tokens` がリクエストにない場合、proxyが `DEFAULT_MAX_TOKENS` を自動で追加します。`grammar` または `grammar_file` がある場合は `GRAMMAR_DEFAULT_MAX_TOKENS` を使います。
+`PROXY_API_KEY` を設定した場合は、Web UIの「Proxy API Key」に同じ値を入力してください。APIクライアントも `Authorization: Bearer <key>` が必要になります（`/v1/*` は `x-api-key: <key>` でも可。[APIキー](#apiキー)）。
+
+GGUFモデル宛ての `/v1/chat/completions` で `max_tokens` がリクエストにない場合、proxyが `DEFAULT_MAX_TOKENS` を自動で追加します。`grammar` または `grammar_file` がある場合は `GRAMMAR_DEFAULT_MAX_TOKENS` を使います。外部エンジン宛て、および `/v1/messages` `/v1/responses` では追加しません（エンジン自身の既定に任せます）。
 
 ## 起動
 
@@ -75,7 +78,7 @@ Web UIから起動した `llama-server` のログは、`uv run python server.py`
 
 OpenAI互換APIのリクエスト/レスポンスは、モデルごとに `.llm-server/request-logs/` へJSON Lines形式で保存されます。ファイル名は `<model>-<hash>.YYYY-MM-DD.jsonl` です。`REQUEST_RESPONSE_LOG_RETENTION_DAYS` の既定値は `7` で、保存期間を過ぎたログは次回書き込み時に削除されます。
 
-`/v1/models` の `id` がAPIで指定するモデル名です。既知の未ロードモデルを `model` に指定した場合、proxyが用途に合うモードでロードしてから転送します。`model` が未指定、`"local"`、または存在しない値の場合は、Running Modelsで設定した同用途の既定モデルへ転送します。既定モデルが起動していない場合は、最後に起動した同用途のモデルへフォールバックします。
+`/v1/models` の `id` がAPIで指定するモデル名です（外部エンジンはエンジンID、GGUFは `MODEL_DIR` からの相対パス）。既知の未ロードモデルを `model` に指定した場合、proxyが用途に合うモードでロードしてから転送します。`model` が未指定、`"local"`、または存在しない値の場合は、Running Modelsで設定した同用途の既定モデルへ転送します。既定モデルが起動していない場合は、最後に起動した同用途のモデルへフォールバックします。
 
 Running Modelsの `Save Startup Profile` は、現在ロード中のモデルとchat/embeddings別の既定モデルの組み合わせをJSONファイルへ保存します。パス欄を空にすると `.llm-server/startup-profile.json` に保存されます。保存した構成を次回起動時に自動ロードするには、以下のどちらかでファイルを指定します。
 
@@ -90,6 +93,86 @@ MODEL_STARTUP_FILE=.llm-server/startup-profile.json
 プロファイル内の相対パスはプロジェクトルートから解決されます。ロードはサーバー起動後にバックグラウンドで始まり、ロードできないモデルがあっても他のモデルのロードは続行されます。
 
 モデル用途はGGUF先頭のarchitecture、pooling、embedding次元数から自動判定します。Web UIの `Mode` と `Pooling` でモデルごとに上書きできます。embeddingモデルは `llama-server --embeddings` で起動されるため、同じGGUFをchat用とembedding用に同時ロードすることはありません。実行中モデルの用途を変更した場合は `Restart` してください。
+
+## 外部エンジン（engines.toml）
+
+llama-server以外の推論サーバーを、起動コマンドを定義した「エンジン」として登録できます。1定義が1モデルIDです。モデルと設定はエンジンの起動コマンド側に固定されているので、proxyは起動・停止・転送だけを行います（Web UIの `Edit` はエンジンには出ません）。
+
+```bash
+cp engines.example.toml engines.toml   # パスを自分の環境に合わせて編集
+```
+
+`engines.toml` はマシン固有のパスを含むためgitの対象外です。proxyの起動時に1回だけ読みます。変更したらproxyを再起動してください。
+
+```toml
+[engines."my-strata-model"]
+label   = "My Strata model"
+cwd     = "/home/user/work/Strata"
+command = ["/home/user/work/Strata/.venv/bin/python",
+           "/home/user/work/Strata/terminal/serve/server.py",
+           "--engine", "strata",
+           "--config", "/home/user/work/Strata/strata-config.json",
+           "--host", "{host}", "--port", "{port}"]
+aliases = ["strata"]
+load_timeout = 900
+exclusive    = true
+```
+
+| キー | 必須 | 内容 |
+| --- | --- | --- |
+| テーブル名 | ○ | モデルID。APIの `model` とUIの識別子になります |
+| `command` | ○ | 実行するargv。`{host}` `{port}` を置換します |
+| `env` | | 追加する環境変数。値の `{host}` `{port}` を置換します。proxyの環境より優先します |
+| `cwd` | | 作業ディレクトリ。省略時はプロジェクトルート |
+| `label` | | UIの表示名。省略時はID |
+| `aliases` | | `model` として受け付ける別名 |
+| `load_timeout` | | readyを待つ秒数。省略時は `MODEL_LOAD_TIMEOUT_SECONDS` |
+| `exclusive` | | `true` なら他のモデルと同時に動かしません（[排他起動](#排他起動exclusive)） |
+
+- **IDはエンジン自身のモデル名にします**（Maya / Strataなら設定JSONの `model_name`）。proxyは転送時に `model` をこのIDへ書き換えるので、`model` を検査するエンジン（Strata）でも通ります。短い名前は `aliases` に置きます。YASAKANIは `model` を見ないのでIDは自由です。
+- `{host}` は常に `127.0.0.1`、`{port}` は `BACKEND_PORT` から順に探した空きポートです。置換は単純な文字列置換なので、他の波括弧はそのまま残ります。
+- **`{host}` は `command` か `env` で必ずエンジンに渡してください。** Maya / Strataの設定JSONは `"host": "0.0.0.0"` なので、渡さないと全インターフェースで待ち受けます。エンジンはloopbackだけで待ち受け、外部からの入口はproxyだけにします。
+- エンジンのready判定は `GET /health` が200かつ `{"status": "ok"}` です。
+- ID・別名に、空文字、`local`、`.gguf` で終わる名前は使えません。未知のキー、空の `command`、ID／別名の重複は起動時にエラーになります。
+- エンジンの用途は `chat` 固定です。`/v1/embeddings` で指定すると `400 model_not_embedding_capable` になります。
+
+### エンジンに渡る環境変数
+
+エンジンの子プロセスには、proxyの環境からproxy自身の設定変数（`MODEL_DIR`、`PROXY_API_KEY`、`BACKEND_*`、`PROXY_*`、`LLAMA_BIN_DIR*`、`ENGINES_FILE`、`MODEL_STARTUP_FILE` など、`.env` で設定できる名前すべて）を除いたものに、定義の `env` を重ねて渡します。`.env` に書いたか、シェルで設定したかは問いません。たとえばYASAKANIの `launch.sh` は `MODEL_DIR` を読むので、proxyの `MODEL_DIR`（GGUF置き場）が渡ると誤ったモデルで起動してしまいます。それ以外の変数（`CUDA_VISIBLE_DEVICES` など）はそのまま渡ります。`llama-server` には今までどおりproxyの環境をそのまま渡します。
+
+### エンジンとAPIキー
+
+- エンジンにはAPIキーを渡しません。エンジン宛ての転送ではクライアントの `Authorization` も転送しません（`PROXY_API_KEY` がエンジンに渡らないようにするため）。GGUF宛ては今までどおり転送します。
+- YASAKANIはloopbackで、キーなしで起動すればキーを要求しません。設定例のように `YASAKANI_API_KEY = ""` で、シェルにある値を打ち消してください。YASAKANIの `.api_key` は使いません。
+- Maya / Strataは、次のどれかがあるとキーを要求し、クライアントには401が返ります: proxyを起動したシェルの `MAYA_API_KEY` / `STRATA_API_KEY`、設定JSONの `api_key` / `api_keys`。空文字の `STRATA_API_KEY` があるとStrataは起動せずに終了するので、`env` で空文字にして打ち消すこともできません。proxyを起動するシェルで次を実行し（変数名だけが表示されます）、これらが無いことを確認してください。
+
+```bash
+compgen -e | grep -E 'API_KEY|STRICT_MODEL'
+```
+
+- 注意: これはYASAKANIが「LANからはキー必須」としている保護を、proxy経由で外すことになります。LAN内の誰でもGPUを使える状態になります（GGUFモデルでも同じです）。制限したい場合は `PROXY_API_KEY` を設定してください。
+- StrataとYASAKANIは、キーなしのとき別サイトのWebページからの要求を拒否しますが、proxyは `Origin` などを転送しないため、proxy経由ではこの拒否は働きません。LAN内の誰かが開いたWebページから、モデルの起動や切り替えを起こせる状態です。これも `PROXY_API_KEY` で制限できます。
+
+### 排他起動（exclusive）
+
+`exclusive = true` のエンジンはGPUをほぼ使い切る前提で、他のモデルと同時に動かしません。
+
+- 排他エンジンを起動する前に、動いている他のモデル（ロード中のものを含む）をすべて停止します。
+- 排他エンジンが動いている間に別のモデルを起動すると、先に排他エンジンを停止します。
+- APIで停止中のモデルを名指しすると自動で起動するので、`model` を変えるだけで切り替わります。
+- GGUFモデルは今までどおり複数同時に起動できます。
+- 停止されるモデルで処理中・ロード待ちのリクエストは失敗します（503。ストリーミング中なら途中で切れます）。
+- 2つのクライアントが別々の排他モデルを交互に呼ぶと、互いのロードを打ち切り合います。
+
+### プロセスの停止
+
+GGUF・エンジンとも、プロセスは新しいプロセスグループで起動し、停止時はグループ全体にSIGTERMを送り、15秒以内に消えなければSIGKILLします。Maya / Strataのように子プロセス（エンジン本体）を起動するサーバーでも、子まで回収します。親プロセスが自分で終了した場合も検知して残った子を回収し、状態を `error` にします。ロードがready前に失敗した場合は、`load_timeout` を待たずに `503 model_load_failed` を返します。
+
+### 既知の制限
+
+- Maya / Strataのダッシュボードは使いません。無効にする設定はありませんが、APIと同じポートの `/` で返る静的ページで、`--open` を付けなければブラウザは開かず、loopback起動なのでLANからも見えません。ダッシュボード用のGPU監視スレッドは常に動きます。
+- Strataの遅延ロード（`--lazy` / `idle_unload_s`）を使うと、`/health` はokでもモデルは未ロードという状態になります。proxyはそのまま転送し、初回リクエストが遅くなるだけです。
+- エンジンのロード進捗は取れないため、UIではロード中を `loading` とだけ表示します。
 
 ## モデル起動設定
 
@@ -248,6 +331,58 @@ curl http://localhost:8000/v1/chat/completions \
 `grammar_file` は `./grammars/` 配下のみ許可されます。絶対パス、`../`、存在しないファイルは400エラーになります。
 
 `grammar` / `grammar_file` 利用時は、文法上まだ続けられる出力をモデルが繰り返す場合があります。このproxyは `max_tokens` 未指定時に `GRAMMAR_DEFAULT_MAX_TOKENS` を自動設定しますが、用途が短いJSONに限定される場合はリクエスト側で `128` から `256` 程度を明示するのもおすすめです。
+
+## Anthropic Messages API / OpenAI Responses API
+
+| パス | 形式 | 主なクライアント | 接続先の指定 |
+| --- | --- | --- | --- |
+| `POST /v1/messages` | Anthropic Messages API | Claude Code、Anthropic SDK | `ANTHROPIC_BASE_URL=http://<host>:8000` |
+| `POST /v1/messages/count_tokens` | 同上（トークン数だけ返す） | 同上 | 同上 |
+| `POST /v1/responses` | OpenAI Responses API | Codex CLI、OpenAI Agents SDK | base URL `http://<host>:8000/v1` |
+
+- proxyは本文を変換しません。`model` でルーティングし（`/v1/chat/completions` と同じ規則）、`model` を解決後のIDに書き換えてそのまま転送します。`stream: true` は受け取った順に中継します。
+- `max_tokens` は追加しません。`grammar_file` の展開も行いません。
+- `anthropic-version` と `anthropic-beta` ヘッダーを転送します。
+- エンジンのエラー応答（400以上）は、ステータス・`Content-Type`・本文を変えずに返します。対応していないパスでは、エンジンが返したエラーがそのまま返ります。proxy自身のエラー（認証、モデル未ロードなど）は `{"error": {"message", "type", "param", "code"}}` 形式です。
+- embedding用に起動したGGUFを指定すると `400 model_not_chat_capable` になります。
+- `GET` / `DELETE /v1/responses/{id}` と `POST /v1/responses/{id}/cancel` は転送しません（`model` が無く、宛先を決められないため）。
+
+```bash
+curl http://localhost:8000/v1/messages \
+  -H 'Content-Type: application/json' \
+  -H 'anthropic-version: 2023-06-01' \
+  -d '{
+    "model": "my-maya-model",
+    "max_tokens": 1024,
+    "messages": [{"role": "user", "content": "hello"}]
+  }'
+```
+
+```bash
+curl http://localhost:8000/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "my-strata-model", "input": "hello"}'
+```
+
+Claude Codeから使う場合:
+
+```bash
+ANTHROPIC_BASE_URL=http://<host>:8000 claude
+```
+
+Claude Codeは `claude-...` というモデル名を送ります。一致するモデルが無い名前は、稼働中の既定chatモデル（無ければ最後に起動したchatモデル）へ転送されます。何も動いていないときに自動起動させたい場合は、`engines.toml` の `aliases` にその名前を入れるか、クライアント側のモデル名をエンジンIDにしてください。
+
+エンジン別の対応状況（○は転送先が対応、×はエンジンのエラーがそのまま返ります）:
+
+| | llama-server | Maya | Strata | YASAKANI |
+| --- | --- | --- | --- | --- |
+| `/v1/chat/completions` | ○ | ○ | ○ | ○ |
+| `/v1/messages` | ○ | ○ | ○ | × |
+| `/v1/messages/count_tokens` | ○ | ×（404。計数は独自の `/api/tokens`） | ○ | × |
+| `/v1/responses` | ○ | ○ | ○ | × |
+| `previous_response_id` | - | `store: true` で送った応答だけ後から参照できる（再起動・切り替え後に参照できるかは未確認） | 使えない（応答を保存しない） | - |
+
+リクエストログには3パスとも記録されます。ストリーム応答は形式ごとに1つの応答へまとめて保存します。ストリームの途中でエンジンが失敗イベントを返した場合は `stream_error_event`、終端イベント（`[DONE]`、`message_stop`、`response.completed` など）を受け取らずに切れた場合は `stream_incomplete` としてerrorに分類し、それまでの本文も残します（クライアントへ返す内容は変えません）。
 
 ## `/v1/chat/completions` リクエスト項目
 
@@ -558,7 +693,9 @@ debug寄りの例:
 }
 ```
 
-## APIキーありの例
+## APIキー
+
+`PROXY_API_KEY` が空ならキー不要です。設定すると全APIで必須になります。`/v1/*` は `Authorization: Bearer <key>` に加えて、Anthropic系クライアントが使う `x-api-key: <key>` でも受け付けます。管理API（`/api/*`）は `Authorization` だけです（`/api/logs` と `/api/logs/stream` は `api_key` クエリでも可）。
 
 ```bash
 curl http://localhost:8000/v1/chat/completions \
@@ -577,4 +714,4 @@ curl http://localhost:8000/v1/chat/completions \
 - GGUFメタデータはテンソル本体を読まず、ファイルのパス・サイズ・更新時刻をキーにプロセス内でキャッシュします。
 - 分割GGUFは `00001-of-xxxxx.gguf` の先頭shardだけをモデルとして列挙し、そのメタデータを使います。
 - `mmproj*.gguf` はモデル一覧から除外し、同じディレクトリの対応モデルに関連付けます。
-- proxyが終了すると、このproxyから起動した `llama-server` も停止します。
+- proxyが終了すると、このproxyから起動した `llama-server` と外部エンジンも停止します。
