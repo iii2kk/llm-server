@@ -1417,8 +1417,15 @@ class ProcessManagementTests(FakeProcessTestCase):
         restart_task = asyncio.create_task(self.registry.restart({"model": "b.gguf"}))
         self.assertTrue(await wait_until(lambda: b.is_running() and b.log_store.load_state == "loading"))
         release.set()
-        await status_task
+        status = await status_task
         self.assertEqual(b.log_store.load_state, "loading")
+        # The status is taken again from the new run instead of mixing both runs.
+        self.assertEqual(status["pid"], b.process.pid)
+        self.assertEqual(status["port"], b.port)
+        self.assertEqual(status["backend_url"], b.backend_url)
+        self.assertEqual(status["command"], b.command)
+        self.assertEqual(status["load_state"], "loading")
+        self.assertFalse(status["backend_reachable"])
         await self.registry.stop({"model": "b.gguf"})
         result = await restart_task
         self.assertEqual(result.status_code, 503)

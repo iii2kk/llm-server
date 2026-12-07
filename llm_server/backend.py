@@ -176,6 +176,9 @@ class BackendInstance:
             if backend_health and run_id is not None and self.process is process:
                 await self.log_store.mark_ready(run_id)
         load = await self.log_store.load_summary()
+        if self.process is not process:
+            # Restarted or stopped while waiting: take the status again from one run only.
+            return await self.status()
         return {
             "model_id": self.model_id,
             "kind": "engine" if self.engine is not None else "gguf",
