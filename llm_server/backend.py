@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import signal
 import time
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from .config import (
     DEFAULT_MODEL_PURPOSES,
     DEFAULT_LLAMA_BACKEND,
     LOG_BUFFER_MAX_BYTES,
+    MODEL_LOAD_TIMEOUT_SECONDS,
     MODEL_SETTINGS_FILE,
     RECENT_MODELS_MAX,
 )
@@ -55,20 +57,54 @@ from .settings_store import (
 
 logger = logging.getLogger(__name__)
 
+TERMINATE_TIMEOUT_SECONDS = 15
+EXIT_POLL_SECONDS = 0.5
+
+
+def _process_group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+async def _wait_process_group_gone(pgid: int, timeout_seconds: float | None) -> bool:
+    deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+    while _process_group_exists(pgid):
+        if deadline is not None and time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.1)
+    return True
+
+
+async def _terminate_group(pgid: int) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pgid, signal.SIGTERM)
+    if await _wait_process_group_gone(pgid, TERMINATE_TIMEOUT_SECONDS):
+        return
+    logger.warning("Process group %s did not exit after SIGTERM; sending SIGKILL", pgid)
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(pgid, signal.SIGKILL)
+    await _wait_process_group_gone(pgid, None)
+
+
 class BackendInstance:
     def __init__(
         self,
         *,
         model_id: str,
         model_path: Path,
-        port: int,
         aggregate_log_store: BackendLogStore,
     ) -> None:
         self.model_id = model_id
         self.model_path = model_path
-        self.port = port
-        self.backend_url = f"http://{BACKEND_HOST}:{port}"
+        self.port: int | None = None
+        self.backend_url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
+        self.pgid: int | None = None
         self.command: list[str] = []
         self.settings: dict[str, Any] = {}
         self.started_at: float | None = None
@@ -84,7 +120,8 @@ class BackendInstance:
         self.aggregate_log_store = aggregate_log_store
         self._reader_task: asyncio.Task[None] | None = None
         self._health_task: asyncio.Task[None] | None = None
-        self._lock = asyncio.Lock()
+        self._watch_task: asyncio.Task[None] | None = None
+        self._reap: tuple[asyncio.subprocess.Process, asyncio.Task[None]] | None = None
 
     def is_running(self) -> bool:
         return self.process is not None and self.process.returncode is None
@@ -92,24 +129,32 @@ class BackendInstance:
     def is_active(self) -> bool:
         return self.is_running() or self.run_id is not None
 
+    def is_reaping(self) -> bool:
+        return self.process is not None and self._reap is not None and self._reap[0] is self.process
+
     async def status(self) -> dict[str, Any]:
         process = self.process
-        running = self.is_running()
-        backend_health = await check_backend_health(self.backend_url)
-        if running and backend_health and self.run_id is not None:
-            await self.log_store.mark_ready(self.run_id)
+        run_id = self.run_id
+        backend_url = self.backend_url
+        started_at = self.started_at
+        running = process is not None and process.returncode is None
+        backend_health = False
+        if running and backend_url is not None:
+            backend_health = await check_backend_health(backend_url)
+            if backend_health and run_id is not None and self.process is process:
+                await self.log_store.mark_ready(run_id)
         load = await self.log_store.load_summary()
         return {
             "model_id": self.model_id,
             "model_path": str(self.model_path),
             "running": running,
             "pid": process.pid if running and process else None,
-            "started_at": self.started_at,
+            "started_at": started_at,
             "last_used_at": self.last_used_at,
-            "uptime_seconds": int(time.time() - self.started_at) if running and self.started_at else None,
+            "uptime_seconds": int(time.time() - started_at) if running and started_at else None,
             "last_exit_code": self.last_exit_code,
             "port": self.port,
-            "backend_url": self.backend_url,
+            "backend_url": backend_url,
             "backend_reachable": backend_health,
             "load_run_id": load["run_id"],
             "load_state": load["state"],
@@ -122,172 +167,149 @@ class BackendInstance:
             "command": self.command,
         }
 
-    async def start(self, settings: dict[str, Any], *, conflict_if_running: bool = True) -> dict[str, Any] | JSONResponse:
-        async with self._lock:
-            if self.is_running():
-                if conflict_if_running:
-                    return openai_error_response(
-                        f"llama-server is already running for {self.model_id}",
-                        status_code=409,
-                        error_type="conflict_error",
-                        code="backend_already_running",
-                    )
-                reachable = await wait_for_backend(self.backend_url)
-                if reachable and self.run_id is not None:
-                    await self.log_store.mark_ready(self.run_id)
-                return {
-                    "ok": True,
-                    "backend_reachable": reachable,
-                    "status": await self.status(),
-                }
-
-            backend_id, llama_bin_dir = resolve_llama_backend(settings.get("backend"))
-            command = build_llama_command(
-                settings,
-                model=self.model_path,
-                port=self.port,
-                llama_bin_dir=llama_bin_dir,
-            )
-            run_id = await self.log_store.start_run()
-            env = os.environ.copy()
-            env["LD_LIBRARY_PATH"] = prepend_env_path(
-                env.get("LD_LIBRARY_PATH", ""),
-                str(llama_bin_dir.resolve()),
-            )
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    *command,
-                    env=env,
-                    cwd=str(BASE_DIR),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-            except OSError:
-                await self.log_store.mark_error(run_id)
-                raise
-            self.process = process
-            self.command = command
-            self.settings = dict(settings)
-            self.effective_mode = str(settings["effective_mode"])
-            self.effective_pooling = settings.get("effective_pooling")
-            self.effective_mtp = bool(settings.get("effective_mtp"))
-            self.mtp_draft_tokens = int(settings.get("mtp_draft_tokens", 3))
-            self.backend_id = backend_id
-            self.started_at = time.time()
-            self.last_used_at = self.started_at
-            self.last_exit_code = None
-            self.run_id = run_id
-            self._reader_task = asyncio.create_task(self._read_process_output(process, run_id))
-            self._health_task = asyncio.create_task(self._monitor_backend_health(process, run_id))
-
-        reachable = await wait_for_backend(self.backend_url)
-        if reachable:
-            await self.log_store.mark_ready(run_id)
-        return {
-            "ok": True,
-            "backend_reachable": reachable,
-            "status": await self.status(),
-        }
-
-    async def stop(self) -> dict[str, Any]:
-        async with self._lock:
-            process = self.process
-            run_id = self.run_id
-            if process is None or process.returncode is not None:
-                already_stopped = True
-            else:
-                already_stopped = False
-
-            if not already_stopped:
-                process.terminate()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=15)
-                except asyncio.TimeoutError:
-                    process.kill()
-                    await process.wait()
-
-            self.last_exit_code = process.returncode if process is not None else self.last_exit_code
-            self.process = None
-            self.started_at = None
-            self.command = []
-            self.run_id = None
-
-        if self._health_task is not None:
-            self._health_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._health_task
-            self._health_task = None
-        if self._reader_task is not None:
-            try:
-                await asyncio.wait_for(self._reader_task, timeout=2)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                self._reader_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._reader_task
-            self._reader_task = None
-
-        await self.log_store.mark_stopped(run_id)
-
-        if already_stopped:
-            return {
-                "ok": True,
-                "message": f"llama-server is not running for {self.model_id}",
-                "status": await self.status(),
-            }
-
-        return {"ok": True, "status": await self.status()}
-
-    async def restart(self, settings: dict[str, Any]) -> dict[str, Any]:
-        await self.stop()
-        result = await self.start(settings)
-        return result
-
-    async def _read_process_output(self, process: asyncio.subprocess.Process, run_id: int) -> None:
+    async def spawn(self, settings: dict[str, Any], port: int) -> asyncio.subprocess.Process:
+        backend_id, llama_bin_dir = resolve_llama_backend(settings.get("backend"))
+        command = build_llama_command(
+            settings,
+            model=self.model_path,
+            port=port,
+            llama_bin_dir=llama_bin_dir,
+        )
+        env = os.environ.copy()
+        env["LD_LIBRARY_PATH"] = prepend_env_path(
+            env.get("LD_LIBRARY_PATH", ""),
+            str(llama_bin_dir.resolve()),
+        )
+        backend_url = f"http://{BACKEND_HOST}:{port}"
+        run_id = await self.log_store.start_run()
         try:
-            if process.stdout is None:
-                return
-            while True:
-                chunk = await process.stdout.read(1024)
-                if not chunk:
-                    break
-                text = chunk.decode("utf-8", errors="replace")
-                await self.log_store.append(text, run_id)
-                await self.aggregate_log_store.append(
-                    prefix_log_text(self.model_id, text),
-                    0,
-                    model_id=self.model_id,
-                )
-        finally:
-            try:
-                await process.wait()
-            except ProcessLookupError:
-                pass
-            await self._handle_process_exit(process, run_id)
-
-    async def _monitor_backend_health(self, process: asyncio.subprocess.Process, run_id: int) -> None:
-        try:
-            while process.returncode is None:
-                if await check_backend_health(self.backend_url):
-                    await self.log_store.mark_ready(run_id)
-                    return
-                await asyncio.sleep(0.5)
-        except asyncio.CancelledError:
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                env=env,
+                cwd=str(BASE_DIR),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError:
+            await self.log_store.mark_error(run_id)
             raise
+        self.process = process
+        self.pgid = process.pid
+        self.port = port
+        self.backend_url = backend_url
+        self.command = command
+        self.settings = dict(settings)
+        self.effective_mode = str(settings["effective_mode"])
+        self.effective_pooling = settings.get("effective_pooling")
+        self.effective_mtp = bool(settings.get("effective_mtp"))
+        self.mtp_draft_tokens = int(settings.get("mtp_draft_tokens", 3))
+        self.backend_id = backend_id
+        self.started_at = time.time()
+        self.last_used_at = self.started_at
+        self.last_exit_code = None
+        self.run_id = run_id
+        self._reader_task = asyncio.create_task(self._read_process_output(process, run_id))
+        self._health_task = asyncio.create_task(self._monitor_backend_health(process, run_id, backend_url))
+        self._watch_task = asyncio.create_task(self._watch_exit(process))
+        return process
 
-    async def _handle_process_exit(self, process: asyncio.subprocess.Process, run_id: int) -> None:
-        async with self._lock:
+    async def wait_ready(self, process: asyncio.subprocess.Process | None) -> bool:
+        if process is None or self.process is not process or self.backend_url is None:
+            return False
+        reachable = await wait_for_backend(
+            self.backend_url,
+            MODEL_LOAD_TIMEOUT_SECONDS,
+            process=process,
+        )
+        if not reachable or self.process is not process or self.is_reaping():
+            return False
+        if self.run_id is not None:
+            await self.log_store.mark_ready(self.run_id)
+        return True
+
+    async def stop(self) -> bool:
+        """Stop the current process group. Callers must hold the registry start/stop lock."""
+        process = self.process
+        if process is None:
+            await self.log_store.mark_stopped()
+            return False
+        was_running = process.returncode is None
+        await self.reap(process, requested=True)
+        return was_running
+
+    async def reap(self, process: asyncio.subprocess.Process, *, requested: bool = False) -> None:
+        if self._reap is None or self._reap[0] is not process:
             if self.process is not process:
                 return
+            self._reap = (process, asyncio.create_task(self._reap_group(process, requested)))
+        await asyncio.shield(self._reap[1])
+
+    async def _reap_group(self, process: asyncio.subprocess.Process, requested: bool) -> None:
+        pgid = self.pgid if self.pgid is not None else process.pid
+        run_id = self.run_id
+        reader_task = self._reader_task
+        health_task = self._health_task
+
+        await _terminate_group(pgid)
+
+        if health_task is not None:
+            health_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await health_task
+        if reader_task is not None:
+            try:
+                await asyncio.wait_for(reader_task, timeout=2)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                reader_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reader_task
+
+        if self.process is process:
             self.last_exit_code = process.returncode
             self.process = None
+            self.pgid = None
             self.started_at = None
             self.command = []
             self.run_id = None
-
-        if process.returncode == 0:
+        if requested or process.returncode == 0:
             await self.log_store.mark_stopped(run_id)
         else:
             await self.log_store.mark_error(run_id)
+
+    async def _read_process_output(self, process: asyncio.subprocess.Process, run_id: int) -> None:
+        if process.stdout is None:
+            return
+        while True:
+            chunk = await process.stdout.read(1024)
+            if not chunk:
+                break
+            text = chunk.decode("utf-8", errors="replace")
+            await self.log_store.append(text, run_id)
+            await self.aggregate_log_store.append(
+                prefix_log_text(self.model_id, text),
+                0,
+                model_id=self.model_id,
+            )
+
+    async def _monitor_backend_health(
+        self,
+        process: asyncio.subprocess.Process,
+        run_id: int,
+        backend_url: str,
+    ) -> None:
+        while process.returncode is None and self.process is process:
+            if await check_backend_health(backend_url):
+                if process.returncode is None and self.process is process:
+                    await self.log_store.mark_ready(run_id)
+                return
+            await asyncio.sleep(0.5)
+
+    async def _watch_exit(self, process: asyncio.subprocess.Process) -> None:
+        while process.returncode is None:
+            await asyncio.sleep(EXIT_POLL_SECONDS)
+        await self.reap(process)
 
 
 class BackendRegistry:
@@ -298,6 +320,9 @@ class BackendRegistry:
         self.default_model_ids: dict[str, str] = load_default_model_ids()
         self.aggregate_log_store = BackendLogStore(LOG_BUFFER_MAX_BYTES, echo_stdout=False)
         self._lock = asyncio.Lock()
+        # Serializes process start/stop. Readiness waits happen outside this lock.
+        self._process_lock = asyncio.Lock()
+        self._held_ports: dict[int, int] = {}
 
     async def status(self) -> dict[str, Any]:
         async with self._lock:
@@ -409,10 +434,11 @@ class BackendRegistry:
         if normalized_settings["effective_mode"] == "rerank":
             raise ValueError("rerank models are detected but /v1/rerank is not supported")
         instance = await self._instance_for(model_id, model_path)
-        result = await instance.start(normalized_settings, conflict_if_running=conflict_if_running)
-        if not isinstance(result, JSONResponse):
-            self._save_settings(model_id, normalized_settings)
-        return result
+        async with self._process_lock:
+            spawned = await self._spawn_locked(instance, normalized_settings, conflict_if_running)
+        if isinstance(spawned, JSONResponse):
+            return spawned
+        return await self._finish_start(instance, normalized_settings, spawned)
 
     async def restart(self, settings: dict[str, Any]) -> dict[str, Any] | JSONResponse:
         model_id, model_path = resolve_model_reference_required(
@@ -423,10 +449,12 @@ class BackendRegistry:
         if normalized_settings["effective_mode"] == "rerank":
             raise ValueError("rerank models are detected but /v1/rerank is not supported")
         instance = await self._instance_for(model_id, model_path)
-        result = await instance.restart(normalized_settings)
-        if not isinstance(result, JSONResponse):
-            self._save_settings(model_id, normalized_settings)
-        return result
+        async with self._process_lock:
+            await self._stop_locked(instance)
+            spawned = await self._spawn_locked(instance, normalized_settings, True)
+        if isinstance(spawned, JSONResponse):
+            return spawned
+        return await self._finish_start(instance, normalized_settings, spawned)
 
     async def stop(self, settings: dict[str, Any]) -> dict[str, Any]:
         stop_all = not settings or optional_bool(settings, "all", False)
@@ -438,13 +466,79 @@ class BackendRegistry:
             self.saved_settings,
         )
         instance = await self._instance_for(model_id, model_path)
-        return await instance.stop()
+        async with self._process_lock:
+            was_running = await self._stop_locked(instance)
+        if not was_running:
+            return {
+                "ok": True,
+                "message": f"llama-server is not running for {model_id}",
+                "status": await instance.status(),
+            }
+        return {"ok": True, "status": await instance.status()}
 
     async def stop_all(self) -> dict[str, Any]:
-        async with self._lock:
+        async with self._process_lock:
             instances = list(self.instances.values())
-        results = await asyncio.gather(*(instance.stop() for instance in instances))
-        return {"ok": True, "stopped": len(results), "status": await self.status()}
+            await asyncio.gather(*(self._stop_locked(instance) for instance in instances))
+        return {"ok": True, "stopped": len(instances), "status": await self.status()}
+
+    async def _stop_locked(self, instance: BackendInstance) -> bool:
+        """Stop and reap an instance. The caller must hold _process_lock."""
+        return await instance.stop()
+
+    async def _spawn_locked(
+        self,
+        instance: BackendInstance,
+        settings: dict[str, Any],
+        conflict_if_running: bool,
+    ) -> tuple[asyncio.subprocess.Process, bool] | JSONResponse:
+        """Start a process unless one is already running. The caller must hold _process_lock."""
+        process = instance.process
+        if process is not None and instance.is_running() and not instance.is_reaping():
+            if conflict_if_running:
+                return openai_error_response(
+                    f"llama-server is already running for {instance.model_id}",
+                    status_code=409,
+                    error_type="conflict_error",
+                    code="backend_already_running",
+                )
+            return process, False
+        if instance.is_active():
+            await self._stop_locked(instance)
+
+        port = self._allocate_port_locked()
+        return await instance.spawn(settings, port), True
+
+    async def _finish_start(
+        self,
+        instance: BackendInstance,
+        settings: dict[str, Any],
+        spawned: tuple[asyncio.subprocess.Process, bool],
+        *,
+        save_settings: bool = True,
+    ) -> dict[str, Any] | JSONResponse:
+        process, created = spawned
+        if created:
+            if save_settings:
+                self._save_settings(instance.model_id, settings)
+            else:
+                self._mark_recent(instance.model_id)
+        reachable = await instance.wait_ready(process)
+        if not reachable and (process.returncode is not None or instance.process is not process):
+            await instance.reap(process)
+            return openai_error_response(
+                f"Backend exited before the model was ready: {instance.model_id} "
+                f"(exit code {process.returncode})",
+                status_code=503,
+                error_type="backend_load_error",
+                param="model",
+                code="model_load_failed",
+            )
+        return {
+            "ok": True,
+            "backend_reachable": reachable,
+            "status": await instance.status(),
+        }
 
     async def set_default_model(self, settings: dict[str, Any]) -> dict[str, Any]:
         purpose_value = settings.get("purpose")
@@ -526,7 +620,18 @@ class BackendRegistry:
                 capability_error = model_capability_error(model_id, settings["effective_mode"], purpose)
                 if capability_error:
                     return None, capability_error
-                result = await instance.start(settings, conflict_if_running=False)
+                try:
+                    async with self._process_lock:
+                        spawned = await self._spawn_locked(instance, settings, False)
+                except OSError as exc:
+                    return None, openai_error_response(
+                        f"Failed to start backend: {exc}",
+                        status_code=500,
+                        error_type="backend_start_error",
+                        code="backend_start_failed",
+                    )
+                # API-triggered starts use the saved settings as-is and only update Recent.
+                result = await self._finish_start(instance, settings, spawned, save_settings=False)
                 if isinstance(result, JSONResponse):
                     return None, result
                 if not result.get("backend_reachable"):
@@ -537,21 +642,19 @@ class BackendRegistry:
                         param="model",
                         code="model_load_failed",
                     )
-                self._mark_recent(model_id)
             else:
                 capability_error = model_capability_error(model_id, instance.effective_mode, purpose)
                 if capability_error:
                     return None, capability_error
-            if instance.is_running() and not await wait_for_backend(instance.backend_url):
-                return None, openai_error_response(
-                    f"Model is not ready: {model_id}",
-                    status_code=503,
-                    error_type="backend_load_error",
-                    param="model",
-                    code="model_load_failed",
-                )
-            if instance.is_running():
-                self._mark_recent(model_id)
+                if not await instance.wait_ready(instance.process):
+                    return None, openai_error_response(
+                        f"Model is not ready: {model_id}",
+                        status_code=503,
+                        error_type="backend_load_error",
+                        param="model",
+                        code="model_load_failed",
+                    )
+            self._mark_recent(model_id)
             instance.last_used_at = time.time()
             return instance, None
 
@@ -568,7 +671,7 @@ class BackendRegistry:
                 param="model",
                 code=code,
             )
-        if not await wait_for_backend(instance.backend_url):
+        if not await instance.wait_ready(instance.process):
             label = "Default" if selected_default else "Latest"
             return None, openai_error_response(
                 f"{label} model is not ready: {instance.model_id}",
@@ -615,20 +718,33 @@ class BackendRegistry:
             instance = self.instances.get(model_id)
             if instance is not None:
                 return instance
-            port = self._allocate_port_locked()
             instance = BackendInstance(
                 model_id=model_id,
                 model_path=model_path,
-                port=port,
                 aggregate_log_store=self.aggregate_log_store,
             )
             self.instances[model_id] = instance
             return instance
 
+    def hold_port(self, port: int) -> None:
+        """Count a port as in use by a forwarded request so no other start takes it."""
+        self._held_ports[port] = self._held_ports.get(port, 0) + 1
+
+    def release_port(self, port: int) -> None:
+        count = self._held_ports.get(port, 0) - 1
+        if count > 0:
+            self._held_ports[port] = count
+        else:
+            self._held_ports.pop(port, None)
+
     def _allocate_port_locked(self) -> int:
-        used = {instance.port for instance in self.instances.values() if instance.is_active()}
+        used = {
+            instance.port
+            for instance in self.instances.values()
+            if instance.is_active() and instance.port is not None
+        }
         port = BACKEND_PORT
-        while port in used or not is_tcp_port_available(BACKEND_HOST, port):
+        while port in used or self._held_ports.get(port) or not is_tcp_port_available(BACKEND_HOST, port):
             port += 1
         return port
 

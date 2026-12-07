@@ -210,10 +210,19 @@ async def check_backend_health(backend_url: str) -> bool:
         return False
 
 
-async def wait_for_backend(backend_url: str, timeout_seconds: float = MODEL_LOAD_TIMEOUT_SECONDS) -> bool:
+async def wait_for_backend(
+    backend_url: str,
+    timeout_seconds: float = MODEL_LOAD_TIMEOUT_SECONDS,
+    process: asyncio.subprocess.Process | None = None,
+) -> bool:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
-        if await check_backend_health(backend_url):
+        if process is not None and process.returncode is not None:
+            return False
+        healthy = await check_backend_health(backend_url)
+        if process is not None and process.returncode is not None:
+            return False
+        if healthy:
             return True
         await asyncio.sleep(0.5)
     return False

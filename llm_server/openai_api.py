@@ -91,131 +91,144 @@ async def _forward(
     request_id: str,
     started_at: float,
 ):
+    # Read the target once, right after routing (no await in between), and keep its
+    # port reserved until the response is finished so no other start can take it.
     backend_url = instance.backend_url
-    model_id = instance.model_id
-    logged_request_payload = copy.deepcopy(payload)
-    stream = bool(payload.get("stream", False))
-    backend_endpoint = f"{backend_url}{endpoint}"
+    port = instance.port
+    registry.hold_port(port)
+    port_released_by_stream = False
+    try:
+        model_id = instance.model_id
+        logged_request_payload = copy.deepcopy(payload)
+        stream = bool(payload.get("stream", False))
+        backend_endpoint = f"{backend_url}{endpoint}"
 
-    def log_exchange(status_code: int, response_body: Any, error: str | None = None) -> None:
-        _log_exchange(
-            request_id=request_id,
-            endpoint=endpoint,
-            model_id=model_id,
-            request_payload=logged_request_payload,
-            status_code=status_code,
-            response_body=response_body,
-            started_at=started_at,
-            stream=stream,
-            error=error,
-        )
-
-    def connection_error_response(exc: httpx.HTTPError) -> JSONResponse:
-        if isinstance(exc, httpx.ConnectError):
-            error_response = openai_error_response(
-                f"Could not connect to llama-server at {backend_url}",
-                status_code=503,
-                error_type="backend_connection_error",
-                code="backend_unavailable",
+        def log_exchange(status_code: int, response_body: Any, error: str | None = None) -> None:
+            _log_exchange(
+                request_id=request_id,
+                endpoint=endpoint,
+                model_id=model_id,
+                request_payload=logged_request_payload,
+                status_code=status_code,
+                response_body=response_body,
+                started_at=started_at,
+                stream=stream,
+                error=error,
             )
-            error = "backend_connect_error"
-        else:
-            error_response = openai_error_response(
-                f"Backend request failed: {exc}",
-                status_code=502,
-                error_type="backend_error",
-                code="backend_error",
-            )
-            error = str(exc)
-        log_exchange(error_response.status_code, _json_response_body(error_response), error)
-        return error_response
 
-    def error_status_response(status_code: int, body: bytes) -> JSONResponse:
-        error_response = backend_error_response(status_code, body)
-        log_exchange(error_response.status_code, _json_response_body(error_response), "backend_error_response")
-        return error_response
+        def connection_error_response(exc: httpx.HTTPError) -> JSONResponse:
+            if isinstance(exc, httpx.ConnectError):
+                error_response = openai_error_response(
+                    f"Could not connect to llama-server at {backend_url}",
+                    status_code=503,
+                    error_type="backend_connection_error",
+                    code="backend_unavailable",
+                )
+                error = "backend_connect_error"
+            else:
+                error_response = openai_error_response(
+                    f"Backend request failed: {exc}",
+                    status_code=502,
+                    error_type="backend_error",
+                    code="backend_error",
+                )
+                error = str(exc)
+            log_exchange(error_response.status_code, _json_response_body(error_response), error)
+            return error_response
 
-    if not stream:
+        def error_status_response(status_code: int, body: bytes) -> JSONResponse:
+            error_response = backend_error_response(status_code, body)
+            log_exchange(error_response.status_code, _json_response_body(error_response), "backend_error_response")
+            return error_response
+
+        if not stream:
+            try:
+                async with httpx.AsyncClient(timeout=None) as client:
+                    response = await client.post(backend_endpoint, json=payload, headers=forward_headers(request))
+            except httpx.HTTPError as exc:
+                return connection_error_response(exc)
+
+            if response.status_code >= 400:
+                return error_status_response(response.status_code, response.content)
+            try:
+                response_json = response.json()
+            except json.JSONDecodeError:
+                error_response = openai_error_response(
+                    "Backend returned a non-JSON response",
+                    status_code=502,
+                    error_type="backend_error",
+                    code="backend_non_json_response",
+                )
+                log_exchange(
+                    error_response.status_code,
+                    {
+                        "proxy_error": _json_response_body(error_response),
+                        "backend_body": decode_response_body(
+                            response.content,
+                            response.headers.get("content-type"),
+                        ),
+                    },
+                    "backend_non_json_response",
+                )
+                return error_response
+            log_exchange(response.status_code, response_json)
+            return JSONResponse(status_code=response.status_code, content=response_json)
+
+        client = httpx.AsyncClient(timeout=None)
         try:
-            async with httpx.AsyncClient(timeout=None) as client:
-                response = await client.post(backend_endpoint, json=payload, headers=forward_headers(request))
+            backend_request = client.build_request(
+                "POST",
+                backend_endpoint,
+                json=payload,
+                headers=forward_headers(request),
+            )
+            backend_response = await client.send(backend_request, stream=True)
         except httpx.HTTPError as exc:
+            await client.aclose()
             return connection_error_response(exc)
 
-        if response.status_code >= 400:
-            return error_status_response(response.status_code, response.content)
-        try:
-            response_json = response.json()
-        except json.JSONDecodeError:
-            error_response = openai_error_response(
-                "Backend returned a non-JSON response",
-                status_code=502,
-                error_type="backend_error",
-                code="backend_non_json_response",
-            )
-            log_exchange(
-                error_response.status_code,
-                {
-                    "proxy_error": _json_response_body(error_response),
-                    "backend_body": decode_response_body(
-                        response.content,
-                        response.headers.get("content-type"),
-                    ),
-                },
-                "backend_non_json_response",
-            )
-            return error_response
-        log_exchange(response.status_code, response_json)
-        return JSONResponse(status_code=response.status_code, content=response_json)
-
-    client = httpx.AsyncClient(timeout=None)
-    try:
-        backend_request = client.build_request(
-            "POST",
-            backend_endpoint,
-            json=payload,
-            headers=forward_headers(request),
-        )
-        backend_response = await client.send(backend_request, stream=True)
-    except httpx.HTTPError as exc:
-        await client.aclose()
-        return connection_error_response(exc)
-
-    if backend_response.status_code >= 400:
-        body = await backend_response.aread()
-        await backend_response.aclose()
-        await client.aclose()
-        return error_status_response(backend_response.status_code, body)
-
-    media_type = backend_response.headers.get("content-type", "text/event-stream")
-
-    async def stream_backend() -> Any:
-        chunks: list[bytes] = []
-        stream_error: str | None = None
-        try:
-            async for chunk in backend_response.aiter_raw():
-                chunks.append(chunk)
-                yield chunk
-        except asyncio.CancelledError:
-            stream_error = "client_disconnected"
-            raise
-        except Exception as exc:
-            stream_error = str(exc)
-            raise
-        finally:
-            log_exchange(
-                backend_response.status_code,
-                decode_response_body(b"".join(chunks), media_type),
-                stream_error,
-            )
+        if backend_response.status_code >= 400:
+            body = await backend_response.aread()
             await backend_response.aclose()
             await client.aclose()
+            return error_status_response(backend_response.status_code, body)
 
-    return StreamingResponse(
-        stream_backend(),
-        status_code=backend_response.status_code,
-        media_type=media_type,
-    )
+        media_type = backend_response.headers.get("content-type", "text/event-stream")
+
+        async def stream_backend() -> Any:
+            chunks: list[bytes] = []
+            stream_error: str | None = None
+            try:
+                async for chunk in backend_response.aiter_raw():
+                    chunks.append(chunk)
+                    yield chunk
+            except asyncio.CancelledError:
+                stream_error = "client_disconnected"
+                raise
+            except Exception as exc:
+                stream_error = str(exc)
+                raise
+            finally:
+                try:
+                    log_exchange(
+                        backend_response.status_code,
+                        decode_response_body(b"".join(chunks), media_type),
+                        stream_error,
+                    )
+                    await backend_response.aclose()
+                    await client.aclose()
+                finally:
+                    registry.release_port(port)
+
+        port_released_by_stream = True
+        return StreamingResponse(
+            stream_backend(),
+            status_code=backend_response.status_code,
+            media_type=media_type,
+        )
+    finally:
+        if not port_released_by_stream:
+            registry.release_port(port)
 
 
 @router.post("/v1/chat/completions", response_model=None)

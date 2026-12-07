@@ -1,17 +1,26 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import io
 import json
 import os
+import signal
+import socket
 import struct
+import sys
 import tempfile
 import time
 import unittest
 from datetime import date, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 import server
 from llm_server.request_logs import (
@@ -606,16 +615,20 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
                 self.started_at = started_at
                 self.backend_url = f"http://{model_id}"
                 self.last_used_at = None
+                self.process = object()
 
             def is_active(self) -> bool:
                 return True
+
+            async def wait_ready(self, process) -> bool:
+                return process is self.process
 
         default = FakeInstance("default.gguf", 10)
         latest = FakeInstance("latest.gguf", 20)
         registry.instances = {"default.gguf": default, "latest.gguf": latest}
         registry.default_model_ids = {"chat": "default.gguf"}
 
-        with patch("llm_server.backend.wait_for_backend", AsyncMock(return_value=True)):
+        with patch.object(registry, "_persist_settings"):
             selected, error = await registry.backend_for_request(None, purpose="chat")
 
         self.assertIsNone(error)
@@ -724,7 +737,7 @@ class EmbeddingsApiTests(unittest.TestCase):
         self.assertEqual(response.json()["error"]["code"], "unsupported_parameter")
 
     def test_embedding_response_is_forwarded(self) -> None:
-        instance = type("Instance", (), {"model_id": "embedding.gguf", "backend_url": "http://backend"})()
+        instance = type("Instance", (), {"model_id": "embedding.gguf", "backend_url": "http://backend", "port": 18080})()
         backend_response = httpx.Response(
             200,
             json={
@@ -765,7 +778,7 @@ class EmbeddingsApiTests(unittest.TestCase):
         self.assertEqual(response.json()["data"][0]["embedding"], [0.1, 0.2])
 
     def test_embedding_exchange_is_logged_by_model(self) -> None:
-        instance = type("Instance", (), {"model_id": "nested/embedding.gguf", "backend_url": "http://backend"})()
+        instance = type("Instance", (), {"model_id": "nested/embedding.gguf", "backend_url": "http://backend", "port": 18080})()
         backend_response = httpx.Response(
             200,
             json={
@@ -996,6 +1009,361 @@ class WebUiTests(unittest.TestCase):
         self.assertNotIn("recentRows.innerHTML", script.text)
         self.assertNotIn("backendRows.innerHTML", script.text)
         self.assertIn("setInterval(loadStatus, 5000)", script.text)
+
+
+FAKE_ENGINE = Path(__file__).resolve().parent / "fake_engine.py"
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def process_group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def make_request(path: str, payload: object = None, headers: dict[str, str] | None = None) -> Request:
+    body = b"" if payload is None else json.dumps(payload).encode()
+    raw_headers = [(b"content-type", b"application/json")]
+    raw_headers.extend((key.lower().encode(), value.encode()) for key, value in (headers or {}).items())
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 8000),
+    }
+    sent = False
+
+    async def receive() -> dict[str, object]:
+        nonlocal sent
+        if sent:
+            await asyncio.sleep(3600)
+        sent = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return Request(scope, receive)
+
+
+def response_json(response: object) -> dict:
+    return json.loads(response.body)
+
+
+async def wait_until(predicate, timeout: float = 10.0, interval: float = 0.05) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(interval)
+    return predicate()
+
+
+class FakeProcessTestCase(unittest.IsolatedAsyncioTestCase):
+    """Runs tests/fake_engine.py as real processes behind a fresh registry.
+
+    GGUF models are faked: model resolution and the llama-server command are
+    replaced so that each model name maps to a fake engine command line.
+    """
+
+    load_timeout = 10.0
+
+    async def asyncSetUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.fake_args: dict[str, list[str]] = {}
+        self.port_base = free_port()
+        patches = [
+            patch("llm_server.backend.BACKEND_PORT", self.port_base),
+            patch("llm_server.backend.TERMINATE_TIMEOUT_SECONDS", 1.0),
+            patch("llm_server.backend.MODEL_LOAD_TIMEOUT_SECONDS", self.load_timeout),
+            patch("llm_server.backend.write_saved_model_settings"),
+            patch("llm_server.backend.resolve_model_reference", self._resolve_fake_model),
+            patch("llm_server.backend.resolve_model_reference_required", self._resolve_fake_model_required),
+            patch("llm_server.backend.normalize_backend_settings", self._normalize_fake_settings),
+            patch("llm_server.backend.resolve_llama_backend", lambda value: ("fake", Path(self.temp_dir.name))),
+            patch("llm_server.backend.build_llama_command", self._fake_llama_command),
+            # Keep the fake engines' output out of the test report.
+            patch("llm_server.logs.sys", SimpleNamespace(stdout=io.StringIO())),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        self.registry = server.BackendRegistry()
+        self.registry.saved_settings = {}
+        self.registry.recent_model_ids = []
+        self.registry.default_model_ids = {}
+        for name in ("openai_api", "admin_api"):
+            item = patch(f"llm_server.{name}.registry", self.registry)
+            item.start()
+            self.addCleanup(item.stop)
+        self.request_logger = RequestResponseLogger(Path(self.temp_dir.name) / "request-logs", retention_days=7)
+        item = patch("llm_server.openai_api.request_logger", self.request_logger)
+        item.start()
+        self.addCleanup(item.stop)
+
+    async def asyncTearDown(self) -> None:
+        pgids = [instance.pgid for instance in self.registry.instances.values() if instance.pgid]
+        await asyncio.wait_for(self.registry.stop_all(), timeout=30)
+        for pgid in pgids:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(pgid, signal.SIGKILL)
+
+    def add_fake_model(self, model_id: str, *args: str) -> None:
+        self.fake_args[model_id] = list(args)
+
+    def _resolve_fake_model(self, model, saved_settings=None):
+        if isinstance(model, str) and model in self.fake_args:
+            return model, Path(self.temp_dir.name) / model
+        return None
+
+    def _resolve_fake_model_required(self, model, saved_settings=None):
+        resolved = self._resolve_fake_model(model)
+        if resolved is None:
+            raise ValueError("model must be a GGUF file under MODEL_DIR")
+        return resolved
+
+    def _normalize_fake_settings(self, model_id, model_path, settings):
+        return {
+            **settings,
+            "model": model_id,
+            "backend": "fake",
+            "effective_mode": "chat",
+            "effective_pooling": None,
+            "effective_mtp": False,
+        }
+
+    def _fake_llama_command(self, settings, *, model, port, llama_bin_dir=None):
+        args = self.fake_args[model.name]
+        if args and args[0].startswith("/"):
+            return list(args)
+        return [
+            sys.executable,
+            str(FAKE_ENGINE),
+            "--host",
+            server.BACKEND_HOST,
+            "--port",
+            str(port),
+            "--name",
+            model.name,
+            *args,
+        ]
+
+    async def start_ready(self, model_id: str) -> server.BackendInstance:
+        result = await self.registry.start({"model": model_id})
+        self.assertIsInstance(result, dict, getattr(result, "body", result))
+        self.assertTrue(result["backend_reachable"])
+        return self.registry.instances[model_id]
+
+
+class ProcessManagementTests(FakeProcessTestCase):
+    async def test_start_results(self) -> None:
+        self.add_fake_model("missing.gguf", "/nonexistent/llm-server-test-binary")
+        self.add_fake_model("exits.gguf", "--exit-immediately", "3")
+        self.add_fake_model("slow.gguf", "--ready-delay", "60")
+
+        response = await server.api_start(make_request("/api/start", {"model": "missing.gguf"}), None)
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response_json(response)["error"]["code"], "backend_start_failed")
+        instance, error = await self.registry.backend_for_request("missing.gguf", purpose="chat")
+        self.assertIsNone(instance)
+        self.assertEqual(error.status_code, 500)
+        self.assertEqual(response_json(error)["error"]["code"], "backend_start_failed")
+
+        started = time.monotonic()
+        response = await server.api_start(make_request("/api/start", {"model": "exits.gguf"}), None)
+        self.assertEqual(response.status_code, 503)
+        body = response_json(response)
+        self.assertEqual(body["error"]["code"], "model_load_failed")
+        self.assertIn("exit code 3", body["error"]["message"])
+        instance, error = await self.registry.backend_for_request("exits.gguf", purpose="chat")
+        self.assertEqual(error.status_code, 503)
+        self.assertLess(time.monotonic() - started, self.load_timeout)
+        self.assertFalse(self.registry.instances["exits.gguf"].is_active())
+
+        with patch("llm_server.backend.MODEL_LOAD_TIMEOUT_SECONDS", 1.0):
+            response = await server.api_start(make_request("/api/start", {"model": "slow.gguf"}), None)
+            self.assertEqual(response.status_code, 200)
+            body = response_json(response)
+            self.assertTrue(body["ok"])
+            self.assertFalse(body["backend_reachable"])
+            self.assertTrue(self.registry.instances["slow.gguf"].is_running())
+            instance, error = await self.registry.backend_for_request("slow.gguf", purpose="chat")
+            self.assertEqual(error.status_code, 503)
+            self.assertTrue(self.registry.instances["slow.gguf"].is_running())
+
+        profile = Path(self.temp_dir.name) / "profile.json"
+        profile.write_text(
+            json.dumps({"version": 1, "models": [{"model": "missing.gguf"}, {"model": "exits.gguf"}]}),
+            encoding="utf-8",
+        )
+        result = await self.registry.load_startup_profile(profile)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["loaded"], 0)
+        self.assertEqual(len(result["errors"]), 2)
+
+    async def test_stop_removes_children(self) -> None:
+        self.add_fake_model("sleep.gguf", "--child", "sleep")
+        self.add_fake_model("stubborn.gguf", "--child", "stubborn")
+        for model_id in ("sleep.gguf", "stubborn.gguf"):
+            with self.subTest(model=model_id):
+                instance = await self.start_ready(model_id)
+                pgid = instance.pgid
+                result = await self.registry.stop({"model": model_id})
+                self.assertTrue(result["ok"])
+                self.assertNotIn("message", result)
+                self.assertFalse(process_group_exists(pgid))
+                self.assertFalse(instance.is_active())
+                self.assertEqual(instance.log_store.load_state, "stopped")
+
+    async def test_parent_exit_reaps_stubborn_child(self) -> None:
+        self.add_fake_model("orphan.gguf", "--parent-exit-immediately", "--child", "stubborn")
+        start_task = asyncio.create_task(self.registry.start({"model": "orphan.gguf"}))
+        self.assertTrue(await wait_until(lambda: "orphan.gguf" in self.registry.instances
+                                         and self.registry.instances["orphan.gguf"].process is not None
+                                         and self.registry.instances["orphan.gguf"].process.returncode is not None))
+        instance = self.registry.instances["orphan.gguf"]
+        pgid = instance.pgid
+        self.assertTrue(instance.is_active())
+        self.assertTrue(process_group_exists(pgid))
+        result = await start_task
+        self.assertEqual(result.status_code, 503)
+        self.assertFalse(process_group_exists(pgid))
+        self.assertFalse(instance.is_active())
+        self.assertEqual(instance.log_store.load_state, "error")
+
+    async def test_parent_exit_after_ready_is_detected(self) -> None:
+        self.add_fake_model("late.gguf", "--parent-exit-after-ready", "2", "--child", "stubborn")
+        instance = await self.start_ready("late.gguf")
+        pgid = instance.pgid
+        self.assertTrue(await wait_until(lambda: not instance.is_active(), timeout=10))
+        self.assertFalse(process_group_exists(pgid))
+        self.assertEqual(instance.log_store.load_state, "error")
+        self.assertEqual(instance.last_exit_code, 3)
+
+    async def test_cancelled_stop_still_reaps(self) -> None:
+        self.add_fake_model("stubborn.gguf", "--child", "stubborn")
+        instance = await self.start_ready("stubborn.gguf")
+        pgid = instance.pgid
+        stop_task = asyncio.create_task(self.registry.stop({"model": "stubborn.gguf"}))
+        await asyncio.sleep(0.2)
+        stop_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await stop_task
+        self.assertTrue(process_group_exists(pgid))
+        await self.registry.stop_all()
+        self.assertFalse(process_group_exists(pgid))
+        self.assertFalse(instance.is_active())
+
+    async def test_restart_after_other_model_takes_port(self) -> None:
+        self.add_fake_model("a.gguf")
+        self.add_fake_model("b.gguf")
+        a = await self.start_ready("a.gguf")
+        first_port = a.port
+        await self.registry.stop({"model": "a.gguf"})
+        b = await self.start_ready("b.gguf")
+        self.assertEqual(b.port, first_port)
+        result = await self.registry.restart({"model": "a.gguf"})
+        self.assertTrue(result["backend_reachable"])
+        self.assertNotEqual(a.port, b.port)
+        self.assertTrue(a.is_running() and b.is_running())
+
+    async def test_status_of_stopped_instance_and_concurrent_restart(self) -> None:
+        self.add_fake_model("a.gguf")
+        self.add_fake_model("b.gguf")
+        a = await self.start_ready("a.gguf")
+        await self.registry.stop({"model": "a.gguf"})
+        b = await self.start_ready("b.gguf")
+        self.assertEqual(a.port, b.port)
+        self.assertFalse((await a.status())["backend_reachable"])
+        self.assertTrue((await b.status())["backend_reachable"])
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocking_health(url: str) -> bool:
+            entered.set()
+            await release.wait()
+            return True
+
+        with patch("llm_server.backend.check_backend_health", blocking_health):
+            status_task = asyncio.create_task(b.status())
+            await entered.wait()
+        self.fake_args["b.gguf"] = ["--ready-delay", "60"]
+        restart_task = asyncio.create_task(self.registry.restart({"model": "b.gguf"}))
+        self.assertTrue(await wait_until(lambda: b.is_running() and b.log_store.load_state == "loading"))
+        release.set()
+        await status_task
+        self.assertEqual(b.log_store.load_state, "loading")
+        await self.registry.stop({"model": "b.gguf"})
+        result = await restart_task
+        self.assertEqual(result.status_code, 503)
+
+    async def test_restart_completes_and_waits_for_pending_stop(self) -> None:
+        self.add_fake_model("a.gguf")
+        a = await self.start_ready("a.gguf")
+        old_pgid = a.pgid
+        restart_task = asyncio.create_task(self.registry.restart({"model": "a.gguf"}))
+        await asyncio.sleep(0)
+        stop_task = asyncio.create_task(self.registry.stop({"model": "a.gguf"}))
+        stop_result = await asyncio.wait_for(stop_task, timeout=20)
+        await asyncio.wait_for(restart_task, timeout=20)
+        # The stop ran after the restart had started the new process.
+        self.assertNotIn("message", stop_result)
+        self.assertFalse(a.is_active())
+        self.assertFalse(process_group_exists(old_pgid))
+
+    async def test_concurrent_start_of_same_model(self) -> None:
+        self.add_fake_model("a.gguf", "--ready-delay", "0.5")
+        first, second = await asyncio.gather(
+            self.registry.start({"model": "a.gguf"}),
+            self.registry.start({"model": "a.gguf"}),
+        )
+        results = [first, second]
+        conflicts = [item for item in results if isinstance(item, JSONResponse)]
+        successes = [item for item in results if isinstance(item, dict)]
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0].status_code, 409)
+        self.assertEqual(len(successes), 1)
+        instance = self.registry.instances["a.gguf"]
+        self.assertEqual(successes[0]["status"]["port"], instance.port)
+        self.assertEqual(successes[0]["status"]["backend_url"], instance.backend_url)
+        self.assertTrue(successes[0]["backend_reachable"])
+
+    async def test_operations_during_load_are_not_blocked(self) -> None:
+        self.add_fake_model("slow.gguf", "--ready-delay", "60")
+        start_task = asyncio.create_task(self.registry.start({"model": "slow.gguf"}))
+        self.assertTrue(await wait_until(lambda: "slow.gguf" in self.registry.instances
+                                         and self.registry.instances["slow.gguf"].is_running()))
+        status = await asyncio.wait_for(self.registry.status(), timeout=3)
+        self.assertEqual(status["backends"][0]["load_state"], "loading")
+        self.assertIsNotNone(await asyncio.wait_for(self.registry.logs_for("slow.gguf"), timeout=3))
+        await asyncio.wait_for(self.registry.stop({"model": "slow.gguf"}), timeout=5)
+        result = await asyncio.wait_for(start_task, timeout=5)
+        self.assertEqual(result.status_code, 503)
+
+    async def test_concurrent_stop_and_restart_keep_last_process_monitored(self) -> None:
+        self.add_fake_model("a.gguf")
+        a = await self.start_ready("a.gguf")
+        await asyncio.gather(
+            self.registry.stop({"model": "a.gguf"}),
+            self.registry.restart({"model": "a.gguf"}),
+        )
+        self.assertTrue(a.is_running())
+        self.assertTrue(await wait_until(lambda: a.log_store.load_state == "ready"))
+        snapshot = await a.log_store.snapshot()
+        self.assertIn("listening", "".join(entry["text"] for entry in snapshot["entries"]))
 
 
 if __name__ == "__main__":
