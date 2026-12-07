@@ -1,4 +1,4 @@
-"""llama.cpp OpenAI-compatible proxy package."""
+"""OpenAI-compatible proxy package for llama.cpp and external inference engines."""
 
 from .app import app, create_app
 

@@ -399,20 +399,32 @@ function updateModelRow(row, item) {
   const mmproj = row.querySelector('[data-field="mmproj"]');
   const mtp = row.querySelector('[data-field="mtp"]');
   const saved = row.querySelector('[data-field="saved"]');
+  const isEngine = item.kind === 'engine';
 
   row.classList.toggle('selected', item.relative_path === selectedModelId);
   setText(row.querySelector('[data-field="display-name"]'), item.display_name || item.relative_path);
   setText(row.querySelector('[data-field="path"]'), item.relative_path);
-  setText(row.querySelector('[data-field="size"]'), formatBytes(item.size_bytes));
+  setText(row.querySelector('[data-field="size"]'), isEngine ? '-' : formatBytes(item.size_bytes));
   setClassName(mode, `pill ${item.effective_mode === 'embeddings' ? 'ok' : item.effective_mode === 'rerank' ? 'warn' : ''}`.trim());
   setText(mode, item.effective_mode || 'chat');
-  setText(row.querySelector('[data-field="architecture"]'), `${item.architecture || 'unknown'}${item.effective_pooling ? ` / ${item.effective_pooling}` : ''}`);
-  setClassName(mmproj, `pill ${item.mmproj_path ? 'ok' : ''}`.trim());
-  setText(mmproj, item.mmproj_path ? 'yes' : 'none');
-  setClassName(mtp, `pill ${item.effective_mtp ? 'ok' : item.mtp_supported ? 'warn' : ''}`.trim());
-  setText(mtp, item.effective_mtp ? 'on' : item.mtp_supported ? 'off' : 'none');
-  setClassName(saved, `pill ${savedSettings[item.relative_path] ? 'ok' : 'warn'}`);
-  setText(saved, savedSettings[item.relative_path] ? 'saved' : 'default');
+  setText(
+    row.querySelector('[data-field="architecture"]'),
+    isEngine ? 'engine' : `${item.architecture || 'unknown'}${item.effective_pooling ? ` / ${item.effective_pooling}` : ''}`,
+  );
+  if (isEngine) {
+    for (const pill of [mmproj, mtp, saved]) {
+      setClassName(pill, 'pill');
+      setText(pill, '-');
+    }
+  } else {
+    setClassName(mmproj, `pill ${item.mmproj_path ? 'ok' : ''}`.trim());
+    setText(mmproj, item.mmproj_path ? 'yes' : 'none');
+    setClassName(mtp, `pill ${item.effective_mtp ? 'ok' : item.mtp_supported ? 'warn' : ''}`.trim());
+    setText(mtp, item.effective_mtp ? 'on' : item.mtp_supported ? 'off' : 'none');
+    setClassName(saved, `pill ${savedSettings[item.relative_path] ? 'ok' : 'warn'}`);
+    setText(saved, savedSettings[item.relative_path] ? 'saved' : 'default');
+  }
+  row.querySelector('[data-action="edit-model"]').hidden = isEngine;
   updateStateContent(row.querySelector('[data-field="state"]'), backend);
   setButtonState(row.querySelector('[data-action="start-model"]'), {
     disabled: running,
@@ -438,7 +450,7 @@ function renderModels(options = {}) {
 
   if (!filtered.length) {
     removeUnusedRows(modelRows, []);
-    setEmptyRow(modelRows, 8, 'No matching GGUF files.');
+    setEmptyRow(modelRows, 8, 'No matching models.');
   } else {
     removeEmptyRow(modelRows);
     const modelIds = filtered.map((item) => item.relative_path);
@@ -459,7 +471,7 @@ function renderModels(options = {}) {
   const selected = selectedModel();
   setText(
     document.getElementById('modelMeta'),
-    `${filtered.length} / ${allModels.length} GGUF files under ${modelDir}; selected: ${selected ? (selected.display_name || selected.relative_path) : 'none'}`,
+    `${filtered.length} / ${allModels.length} models (engines.toml${modelDir ? ` and GGUF files under ${modelDir}` : ''}); selected: ${selected ? (selected.display_name || selected.relative_path) : 'none'}`,
   );
 }
 
@@ -482,6 +494,7 @@ function updateRecentModelRow(row, modelId) {
   const item = modelItem(modelId);
   const backend = backendForModel(modelId);
   const missing = !item;
+  const isEngine = item?.kind === 'engine';
   const running = Boolean(backend && (backend.running || backend.load_state === 'loading' || backend.load_state === 'ready'));
   const savedBackend = savedSettings[modelId]?.backend || defaultBackend;
   const stateCell = row.querySelector('[data-field="state"]');
@@ -489,7 +502,7 @@ function updateRecentModelRow(row, modelId) {
   const dot = stateCell.querySelector('[data-field="state-dot"]');
 
   setText(row.querySelector('[data-field="display-name"]'), item?.display_name || modelId);
-  setText(row.querySelector('[data-field="details"]'), `${modelId} / ${backendName(savedBackend)}`);
+  setText(row.querySelector('[data-field="details"]'), `${modelId} / ${isEngine ? 'engine' : backendName(savedBackend)}`);
   if (missing) {
     setClassName(state, 'pill missing');
     dot.hidden = true;
@@ -503,6 +516,7 @@ function updateRecentModelRow(row, modelId) {
     neutral: running,
   });
   row.querySelector('[data-action="edit-recent"]').disabled = missing;
+  row.querySelector('[data-action="edit-recent"]').hidden = isEngine;
 }
 
 function renderRecentModels() {
@@ -562,6 +576,8 @@ function formatBytes(bytes) {
 function stateLabel(backend) {
   const state = backend.load_state || (backend.running ? 'running' : 'stopped');
   const progress = backend.load_progress;
+  // Load progress is read from llama-server output and is not available for engines.
+  if (state === 'loading' && backend.kind === 'engine') return 'loading';
   return state === 'loading' ? `loading ${progress ?? 0}%` : state;
 }
 
@@ -591,7 +607,7 @@ function createBackendRow(modelId) {
   row.dataset.modelId = modelId;
   row.innerHTML = `
     <td class="model-cell" data-field="model"></td>
-    <td><span class="pill" data-field="backend"></span></td>
+    <td><span class="pill" data-field="backend"></span> <span class="pill warn" data-field="exclusive" hidden>exclusive</span></td>
     <td><span class="pill" data-field="mode"></span><span class="subtext" data-field="pooling"></span></td>
     <td data-field="state"></td>
     <td><span class="pill" data-field="default"></span></td>
@@ -619,6 +635,8 @@ function updateBackendRow(row, backend) {
   const defaultForMode = defaultFor.includes(backend.effective_mode);
   setText(row.querySelector('[data-field="model"]'), modelName(backend.model_id));
   setText(row.querySelector('[data-field="backend"]'), backendName(backend.backend || defaultBackend));
+  row.querySelector('[data-field="exclusive"]').hidden = !backend.exclusive;
+  row.querySelector('[data-action="edit"]').hidden = backend.kind === 'engine';
   setClassName(mode, `pill ${backend.effective_mode === 'embeddings' ? 'ok' : ''}`.trim());
   setText(mode, backend.effective_mode || 'chat');
   const details = [
@@ -746,18 +764,24 @@ async function saveStartupProfile() {
 }
 
 async function runAction(action, label, {messageEl = messageLine} = {}) {
+  let error = null;
+  messageEl.textContent = 'working...';
   try {
-    messageEl.textContent = 'working...';
     await action();
-    messageEl.textContent = label;
+  } catch (err) {
+    error = err;
+  }
+  // Refresh settings, Recent and status even when the action failed, so the
+  // settings that were just tried can be edited without reloading the page.
+  try {
     await loadModels(false);
     await loadStatus();
     scheduleLogReconnect();
-    return true;
   } catch (err) {
-    messageEl.textContent = String(err);
-    return false;
+    error = error || err;
   }
+  messageEl.textContent = error ? String(error) : label;
+  return !error;
 }
 
 async function refreshAll() {

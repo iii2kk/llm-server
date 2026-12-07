@@ -59,7 +59,7 @@ async def lifespan(_app: FastAPI):
 
 def create_app() -> FastAPI:
     application = FastAPI(
-        title="llama.cpp OpenAI-compatible proxy",
+        title="Local LLM OpenAI-compatible proxy",
         lifespan=lifespan,
     )
     application.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
