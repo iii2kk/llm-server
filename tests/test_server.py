@@ -1727,5 +1727,85 @@ class EngineProcessTests(FakeProcessTestCase):
         self.assertFalse(instance.is_active())
 
 
+class ExclusiveStartTests(FakeProcessTestCase):
+    async def test_exclusive_engine_stops_other_models(self) -> None:
+        self.add_fake_model("chat.gguf")
+        self.add_fake_engine("shared")
+        self.add_fake_engine("big", exclusive=True)
+        gguf = await self.start_ready("chat.gguf")
+        shared = await self.start_ready("shared")
+        self.assertTrue(gguf.is_running() and shared.is_running())
+
+        big = await self.start_ready("big")
+        self.assertFalse(gguf.is_active())
+        self.assertFalse(shared.is_active())
+        self.assertTrue((await big.status())["exclusive"])
+
+        await self.start_ready("chat.gguf")
+        self.assertFalse(big.is_active())
+        self.assertTrue(gguf.is_running())
+
+    async def test_exclusive_start_waits_for_reaping(self) -> None:
+        self.add_fake_engine("orphan", "--parent-exit-after-ready", "2", "--child", "stubborn")
+        self.add_fake_engine("big", exclusive=True)
+        orphan = await self.start_ready("orphan")
+        pgid = orphan.pgid
+        self.assertTrue(await wait_until(lambda: orphan.process is not None and orphan.process.returncode is not None))
+        self.assertTrue(orphan.is_active())
+        await self.start_ready("big")
+        self.assertFalse(process_group_exists(pgid))
+        self.assertFalse(orphan.is_active())
+        self.assertEqual(orphan.log_store.load_state, "error")
+
+    async def test_switch_while_loading_fails_pending_request(self) -> None:
+        self.add_fake_engine("a", "--ready-delay", "60", exclusive=True)
+        self.add_fake_engine("b", exclusive=True)
+        request_task = asyncio.create_task(
+            server.chat_completions(make_request("/v1/chat/completions", {"model": "a", "messages": []}), None)
+        )
+        self.assertTrue(await wait_until(lambda: "a" in self.registry.instances and self.registry.instances["a"].is_running()))
+        b = await self.start_ready("b")
+        response = await asyncio.wait_for(request_task, timeout=10)
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual((await self.engine_debug(b))["received"], [])
+
+    async def test_switch_while_forwarding_does_not_reach_new_engine(self) -> None:
+        self.add_fake_engine("a", exclusive=True)
+        self.add_fake_engine("b", exclusive=True)
+        self.add_fake_engine("c", exclusive=True)
+        a = await self.start_ready("a")
+        a_port = a.port
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original_post = httpx.AsyncClient.post
+
+        async def blocking_post(client, url, *args, **kwargs):
+            if str(url).endswith("/v1/chat/completions"):
+                entered.set()
+                await release.wait()
+            return await original_post(client, url, *args, **kwargs)
+
+        with patch.object(httpx.AsyncClient, "post", blocking_post):
+            request_task = asyncio.create_task(
+                server.chat_completions(make_request("/v1/chat/completions", {"model": "a", "messages": []}), None)
+            )
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            c = await self.start_ready("c")
+            self.assertNotEqual(c.port, a_port)
+            b = await self.start_ready("b")
+            self.assertNotEqual(b.port, a_port)
+            release.set()
+            response = await asyncio.wait_for(request_task, timeout=10)
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual((await self.engine_debug(b))["received"], [])
+        self.assertEqual(self.registry._held_ports, {})
+        self.assertEqual(self.registry._allocate_port_locked("127.0.0.1"), a_port)
+        await self.registry.stop({"model": "b"})
+        c_result = await self.registry.start({"model": "c"})
+        self.assertTrue(c_result["backend_reachable"])
+        self.assertEqual((await self.engine_debug(c))["received"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

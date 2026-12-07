@@ -251,7 +251,8 @@ class BackendInstance:
             await self.log_store.mark_stopped()
             return False
         was_running = process.returncode is None
-        await self.reap(process, requested=True)
+        # A parent that already exited on its own is an abnormal exit, not a requested stop.
+        await self.reap(process, requested=was_running)
         return was_running
 
     async def reap(self, process: asyncio.subprocess.Process, *, requested: bool = False) -> None:
@@ -517,7 +518,12 @@ class BackendRegistry:
         if instance.is_active():
             await self._stop_locked(instance)
 
-        port = self._allocate_port_locked(ENGINE_HOST if instance.engine is not None else BACKEND_HOST)
+        # Exclusive models never run alongside others; loading and reaping ones count too.
+        for other in list(self.instances.values()):
+            if other is not instance and other.is_active() and (instance.exclusive or other.exclusive):
+                await self._stop_locked(other)
+
+        port =self._allocate_port_locked(ENGINE_HOST if instance.engine is not None else BACKEND_HOST)
         return await instance.spawn(settings, port), True
 
     async def _finish_start(
