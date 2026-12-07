@@ -141,6 +141,15 @@ class BackendInstance:
     def is_reaping(self) -> bool:
         return self.process is not None and self._reap is not None and self._reap[0] is self.process
 
+    def is_current(self, process: asyncio.subprocess.Process | None) -> bool:
+        """True if process is this instance's live process and is not being stopped."""
+        return (
+            process is not None
+            and self.process is process
+            and process.returncode is None
+            and not self.is_reaping()
+        )
+
     async def status(self) -> dict[str, Any]:
         process = self.process
         run_id = self.run_id
@@ -526,20 +535,12 @@ class BackendRegistry:
         port = self._allocate_port_locked(ENGINE_HOST if instance.engine is not None else BACKEND_HOST)
         return await instance.spawn(settings, port), True
 
-    async def _finish_start(
+    async def _wait_started(
         self,
         instance: BackendInstance,
-        settings: dict[str, Any],
-        spawned: tuple[asyncio.subprocess.Process, bool],
-        *,
-        save_settings: bool = True,
-    ) -> dict[str, Any] | JSONResponse:
-        process, created = spawned
-        if created:
-            if save_settings:
-                self._save_settings(instance.model_id, settings)
-            else:
-                self._mark_recent(instance.model_id)
+        process: asyncio.subprocess.Process,
+    ) -> bool | JSONResponse:
+        """Wait for a started process. Returns 503 if it exited before becoming ready."""
         reachable = await instance.wait_ready(process)
         if not reachable and (process.returncode is not None or instance.process is not process):
             await instance.reap(process)
@@ -551,6 +552,20 @@ class BackendRegistry:
                 param="model",
                 code="model_load_failed",
             )
+        return reachable
+
+    async def _finish_start(
+        self,
+        instance: BackendInstance,
+        settings: dict[str, Any],
+        spawned: tuple[asyncio.subprocess.Process, bool],
+    ) -> dict[str, Any] | JSONResponse:
+        process, created = spawned
+        if created:
+            self._save_settings(instance.model_id, settings)
+        reachable = await self._wait_started(instance, process)
+        if isinstance(reachable, JSONResponse):
+            return reachable
         return {
             "ok": True,
             "backend_reachable": reachable,
@@ -649,11 +664,14 @@ class BackendRegistry:
                         error_type="backend_start_error",
                         code="backend_start_failed",
                     )
-                # API-triggered starts use the saved settings as-is and only update Recent.
-                result = await self._finish_start(instance, settings, spawned, save_settings=False)
-                if isinstance(result, JSONResponse):
-                    return None, result
-                if not result.get("backend_reachable"):
+                process, created = spawned
+                if created:
+                    # API-triggered starts use the saved settings as-is and only update Recent.
+                    self._mark_recent(model_id)
+                reachable = await self._wait_started(instance, process)
+                if isinstance(reachable, JSONResponse):
+                    return None, reachable
+                if not reachable:
                     return None, openai_error_response(
                         f"Failed to load model: {model_id}",
                         status_code=503,
@@ -665,7 +683,8 @@ class BackendRegistry:
                 capability_error = model_capability_error(model_id, instance.effective_mode, purpose)
                 if capability_error:
                     return None, capability_error
-                if not await instance.wait_ready(instance.process):
+                process = instance.process
+                if not await instance.wait_ready(process):
                     return None, openai_error_response(
                         f"Model is not ready: {model_id}",
                         status_code=503,
@@ -673,6 +692,9 @@ class BackendRegistry:
                         param="model",
                         code="model_load_failed",
                     )
+            # No await from here until the caller reserves the port in _forward().
+            if not instance.is_current(process):
+                return None, self._stopped_before_forward_error(model_id)
             self._mark_recent(model_id)
             instance.last_used_at = time.time()
             return instance, None
@@ -690,7 +712,8 @@ class BackendRegistry:
                 param="model",
                 code=code,
             )
-        if not await instance.wait_ready(instance.process):
+        process = instance.process
+        if not await instance.wait_ready(process):
             label = "Default" if selected_default else "Latest"
             return None, openai_error_response(
                 f"{label} model is not ready: {instance.model_id}",
@@ -699,9 +722,21 @@ class BackendRegistry:
                 param="model",
                 code="model_load_failed",
             )
+        # No await from here until the caller reserves the port in _forward().
+        if not instance.is_current(process):
+            return None, self._stopped_before_forward_error(instance.model_id)
         self._mark_recent(instance.model_id)
         instance.last_used_at = time.time()
         return instance, None
+
+    def _stopped_before_forward_error(self, model_id: str) -> JSONResponse:
+        return openai_error_response(
+            f"Model was stopped before the request could be forwarded: {model_id}",
+            status_code=503,
+            error_type="backend_load_error",
+            param="model",
+            code="model_load_failed",
+        )
 
     async def default_active_instance(self, *, purpose: str) -> BackendInstance | None:
         async with self._lock:

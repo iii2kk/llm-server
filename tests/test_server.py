@@ -644,6 +644,9 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
             async def wait_ready(self, process) -> bool:
                 return process is self.process
 
+            def is_current(self, process) -> bool:
+                return process is self.process
+
         default = FakeInstance("default.gguf", 10)
         latest = FakeInstance("latest.gguf", 20)
         registry.instances = {"default.gguf": default, "latest.gguf": latest}
@@ -1783,6 +1786,36 @@ class ExclusiveStartTests(FakeProcessTestCase):
         self.assertFalse(process_group_exists(pgid))
         self.assertFalse(orphan.is_active())
         self.assertEqual(orphan.log_store.load_state, "error")
+
+    async def test_switch_after_autostart_ready_does_not_reach_new_engine(self) -> None:
+        self.add_fake_engine("a", exclusive=True)
+        self.add_fake_engine("b", exclusive=True)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original_wait_ready = server.BackendInstance.wait_ready
+
+        async def pausing_wait_ready(instance, process):
+            ready = await original_wait_ready(instance, process)
+            if instance.model_id == "a" and ready:
+                entered.set()
+                await release.wait()
+            return ready
+
+        with patch.object(server.BackendInstance, "wait_ready", pausing_wait_ready):
+            request_task = asyncio.create_task(
+                server.chat_completions(make_request("/v1/chat/completions", {"model": "a", "messages": []}), None)
+            )
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            a_port = self.registry.instances["a"].port
+            b = await self.start_ready("b")
+            self.assertEqual(b.port, a_port)
+            release.set()
+            response = await asyncio.wait_for(request_task, timeout=10)
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response_json(response)["error"]["code"], "model_load_failed")
+        self.assertEqual((await self.engine_debug(b))["received"], [])
+        self.assertEqual(self.registry._held_ports, {})
 
     async def test_switch_while_loading_fails_pending_request(self) -> None:
         self.add_fake_engine("a", "--ready-delay", "60", exclusive=True)
