@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import tomllib
 from dataclasses import dataclass
@@ -67,8 +68,13 @@ def _engine_def(path: Path, engine_id: str, raw: Any) -> EngineDef:
         raise RuntimeError(f"{path}: engines.{engine_id}.cwd must be a non-empty string")
 
     load_timeout = raw.get("load_timeout", MODEL_LOAD_TIMEOUT_SECONDS)
-    if isinstance(load_timeout, bool) or not isinstance(load_timeout, int | float) or load_timeout <= 0:
-        raise RuntimeError(f"{path}: engines.{engine_id}.load_timeout must be a positive number")
+    if (
+        isinstance(load_timeout, bool)
+        or not isinstance(load_timeout, int | float)
+        or not math.isfinite(load_timeout)
+        or load_timeout <= 0
+    ):
+        raise RuntimeError(f"{path}: engines.{engine_id}.load_timeout must be a finite positive number")
 
     exclusive = raw.get("exclusive", False)
     if not isinstance(exclusive, bool):

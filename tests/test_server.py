@@ -1551,6 +1551,9 @@ aliases = ["qwen-short"]
             "gguf id": '[engines."model.GGUF"]\ncommand = ["x"]\n',
             "gguf alias": '[engines.a]\ncommand = ["x"]\naliases = ["b.gguf"]\n',
             "empty id": '[engines.""]\ncommand = ["x"]\n',
+            "zero load_timeout": '[engines.a]\ncommand = ["x"]\nload_timeout = 0\n',
+            "nan load_timeout": '[engines.a]\ncommand = ["x"]\nload_timeout = nan\n',
+            "inf load_timeout": '[engines.a]\ncommand = ["x"]\nload_timeout = inf\n',
         }
         for name, text in cases.items():
             with self.subTest(case=name):
