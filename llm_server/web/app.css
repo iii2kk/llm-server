@@ -570,6 +570,9 @@ th {
   font-weight: 800;
   white-space: nowrap;
 }
+.pill[hidden] {
+  display: none;
+}
 .pill.ok {
   color: #16644f;
   background: #e5f4ee;
