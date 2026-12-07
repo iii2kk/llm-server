@@ -8,9 +8,14 @@ process trees that misbehave on exit.
 Per-request behaviour is selected with extra keys in the JSON body:
   fake_stream: "ok" | "error" | "error_first" | "error_no_key" | "truncate"
   fake_delay:  seconds to wait after the first SSE event
+  fake_wait_release: true to hold the rest of the SSE stream after the first
+                     event until GET /release is called (10 second limit)
   fake_plain_404: true to answer with a plain-text 404
   fake_cut_error: true to send a 500 header and close in the middle of the body
   fake_gzip: true to send the SSE stream gzip-compressed (Content-Encoding: gzip)
+
+GET /exit-parent makes the parent exit with code 3 after replying, leaving any
+child process behind.
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ STATE: dict[str, Any] = {
     "child_pid": None,
 }
 LOCK = threading.Lock()
+RELEASE = threading.Event()
 
 
 def parse_args() -> argparse.Namespace:
@@ -50,7 +56,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--exit-immediately", type=int, default=None, metavar="CODE")
     parser.add_argument("--child", choices=("none", "sleep", "stubborn"), default="none")
     parser.add_argument("--parent-exit-immediately", action="store_true")
-    parser.add_argument("--parent-exit-after-ready", type=float, default=None, metavar="SECONDS")
     args, _unknown = parser.parse_known_args()
     return args
 
@@ -211,6 +216,15 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_json(200, {"status": "ok"})
             return
+        if self.path == "/exit-parent":
+            self.send_json(200, {"exiting": True})
+            self.wfile.flush()
+            print("parent exiting, child left behind", flush=True)
+            os._exit(3)
+        if self.path == "/release":
+            RELEASE.set()
+            self.send_json(200, {"released": True})
+            return
         if self.path == "/debug":
             with LOCK:
                 received = list(STATE["received"])
@@ -289,15 +303,9 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.flush()
             if index == 0 and payload.get("fake_delay"):
                 time.sleep(float(payload["fake_delay"]))
+            if index == 0 and payload.get("fake_wait_release"):
+                RELEASE.wait(10)
         self.close_connection = True
-
-
-def exit_parent_later(delay: float) -> None:
-    while time.monotonic() - STATE["started_at"] < ARGS.ready_delay:
-        time.sleep(0.05)
-    time.sleep(delay)
-    print("parent exiting, child left behind", flush=True)
-    os._exit(3)
 
 
 def main() -> None:
@@ -311,8 +319,6 @@ def main() -> None:
     server = ThreadingHTTPServer((ARGS.host, ARGS.port), Handler)
     server.daemon_threads = True
     print(f"fake engine {ARGS.name} listening on {ARGS.host}:{ARGS.port}", flush=True)
-    if ARGS.parent_exit_after_ready is not None:
-        threading.Thread(target=exit_parent_later, args=(ARGS.parent_exit_after_ready,), daemon=True).start()
     server.serve_forever()
 
 

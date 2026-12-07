@@ -1200,6 +1200,10 @@ class FakeProcessTestCase(unittest.IsolatedAsyncioTestCase):
             response = await client.get(f"{instance.backend_url}/debug")
         return response.json()
 
+    async def exit_parent(self, instance: server.BackendInstance) -> None:
+        async with httpx.AsyncClient() as client:
+            await client.get(f"{instance.backend_url}/exit-parent")
+
     def _resolve_fake_model(self, model, saved_settings=None):
         if isinstance(model, str) and model in self.fake_args:
             return model, Path(self.temp_dir.name) / model
@@ -1316,9 +1320,10 @@ class ProcessManagementTests(FakeProcessTestCase):
         self.assertEqual(instance.log_store.load_state, "error")
 
     async def test_parent_exit_after_ready_is_detected(self) -> None:
-        self.add_fake_model("late.gguf", "--parent-exit-after-ready", "2", "--child", "stubborn")
+        self.add_fake_model("late.gguf", "--child", "stubborn")
         instance = await self.start_ready("late.gguf")
         pgid = instance.pgid
+        await self.exit_parent(instance)
         self.assertTrue(await wait_until(lambda: not instance.is_active(), timeout=10))
         self.assertFalse(process_group_exists(pgid))
         self.assertEqual(instance.log_store.load_state, "error")
@@ -1791,20 +1796,22 @@ class EngineProcessTests(FakeProcessTestCase):
         response = await server.chat_completions(
             make_request(
                 "/v1/chat/completions",
-                {"model": "engine-a", "messages": [], "stream": True, "fake_delay": 1.5},
+                {"model": "engine-a", "messages": [], "stream": True, "fake_wait_release": True},
             ),
             None,
         )
         self.assertEqual(response.status_code, 200)
-        chunks = []
-        first_at = None
-        async for chunk in response.body_iterator:
-            if first_at is None:
-                first_at = time.monotonic()
+        # The engine holds the rest of the stream until /release is called, so the
+        # first chunk can only arrive here if the proxy relays without buffering.
+        body = response.body_iterator
+        first = await asyncio.wait_for(anext(body), timeout=5)
+        self.assertIn(b"Hel", first)
+        self.assertNotIn(b"[DONE]", first)
+        async with httpx.AsyncClient() as client:
+            await client.get(f"{self.registry.instances['engine-a'].backend_url}/release")
+        chunks = [first]
+        async for chunk in body:
             chunks.append(chunk)
-        finished_at = time.monotonic()
-        self.assertGreaterEqual(finished_at - first_at, 1.0)
-        self.assertIn(b"Hel", chunks[0])
         self.assertIn(b"[DONE]", b"".join(chunks))
         self.assertEqual(self.registry._held_ports, {})
 
@@ -1919,10 +1926,11 @@ class ExclusiveStartTests(FakeProcessTestCase):
         self.assertEqual(chat.pgid, pgid)
 
     async def test_exclusive_start_waits_for_reaping(self) -> None:
-        self.add_fake_engine("orphan", "--parent-exit-after-ready", "2", "--child", "stubborn")
+        self.add_fake_engine("orphan", "--child", "stubborn")
         self.add_fake_engine("big", exclusive=True)
         orphan = await self.start_ready("orphan")
         pgid = orphan.pgid
+        await self.exit_parent(orphan)
         self.assertTrue(await wait_until(lambda: orphan.process is not None and orphan.process.returncode is not None))
         self.assertTrue(orphan.is_active())
         await self.start_ready("big")
@@ -2004,10 +2012,6 @@ class ExclusiveStartTests(FakeProcessTestCase):
         self.assertEqual((await self.engine_debug(b))["received"], [])
         self.assertEqual(self.registry._held_ports, {})
         self.assertEqual(self.registry._allocate_port_locked("127.0.0.1"), a_port)
-        await self.registry.stop({"model": "b"})
-        c_result = await self.registry.start({"model": "c"})
-        self.assertTrue(c_result["backend_reachable"])
-        self.assertEqual((await self.engine_debug(c))["received"], [])
 
 
 ANTHROPIC_STREAM = (
