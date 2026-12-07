@@ -64,6 +64,10 @@ TERMINATE_TIMEOUT_SECONDS = 15
 EXIT_POLL_SECONDS = 0.5
 
 
+class BackendStopError(RuntimeError):
+    """A process group could not be removed, even with SIGKILL."""
+
+
 def _process_group_exists(pgid: int) -> bool:
     try:
         os.killpg(pgid, 0)
@@ -91,7 +95,17 @@ async def _terminate_group(pgid: int) -> None:
     logger.warning("Process group %s did not exit after SIGTERM; sending SIGKILL", pgid)
     with contextlib.suppress(ProcessLookupError):
         os.killpg(pgid, signal.SIGKILL)
-    await _wait_process_group_gone(pgid, None)
+    if not await _wait_process_group_gone(pgid, TERMINATE_TIMEOUT_SECONDS):
+        raise BackendStopError(f"Process group {pgid} is still present after SIGKILL")
+
+
+def backend_stop_error_response(exc: BackendStopError) -> JSONResponse:
+    return openai_error_response(
+        str(exc),
+        status_code=500,
+        error_type="backend_stop_error",
+        code="backend_stop_failed",
+    )
 
 
 class BackendInstance:
@@ -277,12 +291,26 @@ class BackendInstance:
         reader_task = self._reader_task
         health_task = self._health_task
 
-        await _terminate_group(pgid)
+        try:
+            await _terminate_group(pgid)
+        except BackendStopError as exc:
+            # Keep the instance active (its port stays reserved) and let a later Stop retry.
+            logger.error("Failed to stop %s: %s", self.model_id, exc)
+            if self._reap is not None and self._reap[0] is process:
+                self._reap = None
+            if run_id is not None:
+                await self.log_store.mark_error(run_id)
+            raise BackendStopError(f"Failed to stop {self.model_id}: {exc}") from exc
 
+        # The group is gone: settle the state even if a helper task failed.
         if health_task is not None:
             health_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
+            try:
                 await health_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                logger.warning("Health monitor for %s failed", self.model_id, exc_info=True)
         if reader_task is not None:
             try:
                 await asyncio.wait_for(reader_task, timeout=2)
@@ -290,6 +318,8 @@ class BackendInstance:
                 reader_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await reader_task
+            except Exception:
+                logger.warning("Log reader for %s failed", self.model_id, exc_info=True)
 
         if self.process is process:
             self.last_exit_code = process.returncode
@@ -334,7 +364,12 @@ class BackendInstance:
     async def _watch_exit(self, process: asyncio.subprocess.Process) -> None:
         while process.returncode is None:
             await asyncio.sleep(EXIT_POLL_SECONDS)
-        await self.reap(process)
+        try:
+            await self.reap(process)
+        except BackendStopError:
+            # Already logged and recorded as an error state by _reap_group(); a later
+            # Stop retries. Nobody awaits this task, so do not leave the exception in it.
+            pass
 
 
 class BackendRegistry:
@@ -428,7 +463,7 @@ class BackendRegistry:
         for settings in models:
             try:
                 result = await self.start(settings, conflict_if_running=False)
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError, BackendStopError) as exc:
                 error = {"model": settings.get("model"), "error": str(exc)}
                 errors.append(error)
                 logger.warning("Failed to autoload %s from %s: %s", settings.get("model"), profile_path, exc)
@@ -500,7 +535,17 @@ class BackendRegistry:
     async def stop_all(self) -> dict[str, Any]:
         async with self._process_lock:
             instances = list(self.instances.values())
-            await asyncio.gather(*(self._stop_locked(instance) for instance in instances))
+            # Try every instance even if one of them cannot be stopped.
+            results = await asyncio.gather(
+                *(self._stop_locked(instance) for instance in instances),
+                return_exceptions=True,
+            )
+        failures = [result for result in results if isinstance(result, BaseException)]
+        for failure in failures:
+            if not isinstance(failure, BackendStopError):
+                raise failure
+        if failures:
+            raise BackendStopError("; ".join(str(failure) for failure in failures))
         return {"ok": True, "stopped": len(instances), "status": await self.status()}
 
     async def _stop_locked(self, instance: BackendInstance) -> bool:
@@ -664,11 +709,16 @@ class BackendRegistry:
                         error_type="backend_start_error",
                         code="backend_start_failed",
                     )
+                except BackendStopError as exc:
+                    return None, backend_stop_error_response(exc)
                 process, created = spawned
                 if created:
                     # API-triggered starts use the saved settings as-is and only update Recent.
                     self._mark_recent(model_id)
-                reachable = await self._wait_started(instance, process)
+                try:
+                    reachable = await self._wait_started(instance, process)
+                except BackendStopError as exc:
+                    return None, backend_stop_error_response(exc)
                 if isinstance(reachable, JSONResponse):
                     return None, reachable
                 if not reachable:

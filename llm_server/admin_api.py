@@ -8,7 +8,7 @@ import httpx
 from fastapi import APIRouter, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .backend import registry
+from .backend import BackendStopError, backend_stop_error_response, registry
 from .config import (
     BACKEND_LABELS,
     DEFAULT_LLAMA_BACKEND,
@@ -203,6 +203,8 @@ async def api_start(request: Request, authorization: str | None = Header(default
             error_type="backend_start_error",
             code="backend_start_failed",
         )
+    except BackendStopError as exc:
+        return backend_stop_error_response(exc)
 
 
 @router.post("/api/stop")
@@ -220,6 +222,8 @@ async def api_stop(request: Request, authorization: str | None = Header(default=
         return openai_error_response("Request body must be valid JSON", code="invalid_json")
     except ValueError as exc:
         return openai_error_response(str(exc), param="model", code="invalid_backend_settings")
+    except BackendStopError as exc:
+        return backend_stop_error_response(exc)
 
 
 @router.post("/api/restart")
@@ -244,6 +248,8 @@ async def api_restart(request: Request, authorization: str | None = Header(defau
             error_type="backend_start_error",
             code="backend_start_failed",
         )
+    except BackendStopError as exc:
+        return backend_stop_error_response(exc)
 
 
 @router.post("/api/default-model")

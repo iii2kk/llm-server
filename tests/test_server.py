@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 import server
+from llm_server import backend as backend_module
 from llm_server import openai_api
 from llm_server.engines import EngineDef, build_engine_launch, load_engines
 from llm_server.request_logs import (
@@ -1309,6 +1310,58 @@ class ProcessManagementTests(FakeProcessTestCase):
         self.assertFalse(process_group_exists(pgid))
         self.assertEqual(instance.log_store.load_state, "error")
         self.assertEqual(instance.last_exit_code, 3)
+
+    async def test_stuck_process_group_fails_stop_and_can_be_retried(self) -> None:
+        self.add_fake_engine("stuck")
+        self.add_fake_engine("other")
+        stuck = await self.start_ready("stuck")
+        other = await self.start_ready("other")
+        stuck_pgid = stuck.pgid
+        real_exists = backend_module._process_group_exists
+
+        def never_gone(pgid: int) -> bool:
+            return True if pgid == stuck_pgid else real_exists(pgid)
+
+        with patch("llm_server.backend._process_group_exists", never_gone):
+            started = time.monotonic()
+            response = await asyncio.wait_for(
+                server.api_stop(make_request("/api/stop", {"model": "stuck"}), None),
+                timeout=10,
+            )
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual(response.status_code, 500)
+            self.assertEqual(response_json(response)["error"]["code"], "backend_stop_failed")
+            self.assertTrue(stuck.is_active())
+            self.assertEqual(stuck.log_store.load_state, "error")
+            self.assertNotEqual(self.registry._allocate_port_locked("127.0.0.1"), stuck.port)
+
+            # Stop all tries every instance and then reports the failure.
+            with self.assertRaises(backend_module.BackendStopError):
+                await asyncio.wait_for(self.registry.stop_all(), timeout=10)
+            self.assertFalse(other.is_active())
+            self.assertTrue(stuck.is_active())
+
+        result = await asyncio.wait_for(self.registry.stop({"model": "stuck"}), timeout=10)
+        self.assertTrue(result["ok"])
+        self.assertFalse(stuck.is_active())
+        self.assertFalse(process_group_exists(stuck_pgid))
+
+    async def test_failed_log_reader_does_not_block_reaping(self) -> None:
+        self.add_fake_model("a.gguf")
+
+        async def failing_reader(instance, process, run_id):
+            raise BrokenPipeError("stdout closed")
+
+        with patch.object(server.BackendInstance, "_read_process_output", failing_reader):
+            a = await self.start_ready("a.gguf")
+        pgid = a.pgid
+        with self.assertLogs("llm_server.backend", level="WARNING") as logs:
+            result = await asyncio.wait_for(self.registry.stop({"model": "a.gguf"}), timeout=10)
+        self.assertTrue(result["ok"])
+        self.assertIn("Log reader for a.gguf failed", "\n".join(logs.output))
+        self.assertFalse(a.is_active())
+        self.assertFalse(process_group_exists(pgid))
+        await self.start_ready("a.gguf")
 
     async def test_cancelled_stop_still_reaps(self) -> None:
         self.add_fake_model("stubborn.gguf", "--child", "stubborn")
