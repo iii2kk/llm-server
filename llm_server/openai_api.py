@@ -19,6 +19,7 @@ from .config import (
     LLAMA_BIN_DIRS,
     MODEL_DIR,
 )
+from .engines import engine_options
 from .models import grammar_options, model_options
 from .request_logs import decode_response_body, request_logger
 from .responses import (
@@ -96,6 +97,10 @@ async def _forward(
     backend_url = instance.backend_url
     port = instance.port
     registry.hold_port(port)
+    headers = forward_headers(request)
+    if instance.engine is not None:
+        # Engines run without an API key on loopback; never pass the proxy key on.
+        headers.pop("authorization", None)
     port_released_by_stream = False
     try:
         model_id = instance.model_id
@@ -119,7 +124,7 @@ async def _forward(
         def connection_error_response(exc: httpx.HTTPError) -> JSONResponse:
             if isinstance(exc, httpx.ConnectError):
                 error_response = openai_error_response(
-                    f"Could not connect to llama-server at {backend_url}",
+                    f"Could not connect to backend at {backend_url}",
                     status_code=503,
                     error_type="backend_connection_error",
                     code="backend_unavailable",
@@ -144,7 +149,7 @@ async def _forward(
         if not stream:
             try:
                 async with httpx.AsyncClient(timeout=None) as client:
-                    response = await client.post(backend_endpoint, json=payload, headers=forward_headers(request))
+                    response = await client.post(backend_endpoint, json=payload, headers=headers)
             except httpx.HTTPError as exc:
                 return connection_error_response(exc)
 
@@ -180,7 +185,7 @@ async def _forward(
                 "POST",
                 backend_endpoint,
                 json=payload,
-                headers=forward_headers(request),
+                headers=headers,
             )
             backend_response = await client.send(backend_request, stream=True)
         except httpx.HTTPError as exc:
@@ -244,8 +249,6 @@ async def chat_completions(request: Request, authorization: str | None = Header(
     if grammar_error:
         return grammar_error
 
-    apply_default_max_tokens(payload, uses_grammar)
-
     instance, route_error = await registry.backend_for_request(payload.get("model"), purpose="chat")
     if route_error:
         return route_error
@@ -256,6 +259,9 @@ async def chat_completions(request: Request, authorization: str | None = Header(
             error_type="backend_connection_error",
             code="backend_unavailable",
         )
+    if instance.engine is None:
+        # Engines apply their own default output length.
+        apply_default_max_tokens(payload, uses_grammar)
     payload["model"] = instance.model_id
     return await _forward(
         request,
@@ -276,7 +282,7 @@ async def embeddings(request: Request, authorization: str | None = Header(defaul
         return error
     if "dimensions" in payload:
         return openai_error_response(
-            "dimensions is not supported by this llama-server",
+            "dimensions is not supported by this backend",
             param="dimensions",
             code="unsupported_parameter",
         )
@@ -314,6 +320,21 @@ async def v1_models(authorization: str | None = Header(default=None)) -> JSONRes
     if auth_error:
         return auth_error
     data = [
+        {
+            "id": engine["relative_path"],
+            "object": "model",
+            "created": 0,
+            "owned_by": "local",
+            "architecture": None,
+            "pooling": None,
+            "embedding_dimensions": None,
+            "detected_mode": "chat",
+            "effective_mode": "chat",
+            "capabilities": ["chat"],
+        }
+        for engine in engine_options()
+    ]
+    data += [
         {
             "id": model["relative_path"],
             "object": "model",

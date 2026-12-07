@@ -51,22 +51,13 @@ CONFIGURED_LLAMA_BIN_DIRS = {
     "rocm-fastmtp": os.getenv("LLAMA_BIN_DIR_ROCM_FASTMTP", "").strip(),
 }
 LLAMA_BIN_DIRS = available_llama_bin_dirs(CONFIGURED_LLAMA_BIN_DIRS)
-if not LLAMA_BIN_DIRS:
-    configured = ", ".join(
-        f"{backend_id}={value}"
-        for backend_id, value in CONFIGURED_LLAMA_BIN_DIRS.items()
-        if value
-    )
-    detail = f" Configured values: {configured}." if configured else ""
-    raise RuntimeError(
-        "No usable llama-server binary was found. Set at least one LLAMA_BIN_DIR_* "
-        "variable to a build directory or bin directory containing an executable "
-        f"llama-server.{detail}"
-    )
 DEFAULT_LLAMA_BACKEND = os.getenv("DEFAULT_LLAMA_BACKEND", "vulkan").strip().lower()
 if DEFAULT_LLAMA_BACKEND not in LLAMA_BIN_DIRS:
-    DEFAULT_LLAMA_BACKEND = next(iter(LLAMA_BIN_DIRS))
-MODEL_DIR = Path(required_env("MODEL_DIR")).expanduser()
+    DEFAULT_LLAMA_BACKEND = next(iter(LLAMA_BIN_DIRS), "")
+# GGUF models are only served when a llama-server binary is available.
+MODEL_DIR = Path(required_env("MODEL_DIR")).expanduser() if LLAMA_BIN_DIRS else None
+ENGINES_FILE = Path(os.getenv("ENGINES_FILE", str(BASE_DIR / "engines.toml"))).expanduser()
+ENGINE_HOST = "127.0.0.1"
 BACKEND_HOST = os.getenv("BACKEND_HOST", "127.0.0.1")
 BACKEND_PORT = int(os.getenv("BACKEND_PORT", "8080"))
 PROXY_HOST = os.getenv("PROXY_HOST", "0.0.0.0")
@@ -84,6 +75,32 @@ REQUEST_RESPONSE_LOG_DIR = Path(
 ).expanduser()
 REQUEST_RESPONSE_LOG_RETENTION_DAYS = int(os.getenv("REQUEST_RESPONSE_LOG_RETENTION_DAYS", "7"))
 RECENT_MODELS_MAX = 5
+# Environment variables read by config.py and app.py. They configure the proxy
+# itself and are removed from the environment passed to engine processes.
+PROXY_ENV_NAMES = frozenset(
+    (
+        "LLAMA_BIN_DIR",
+        "LLAMA_BIN_DIR_CUDA",
+        "LLAMA_BIN_DIR_VULKAN",
+        "LLAMA_BIN_DIR_ROCM",
+        "LLAMA_BIN_DIR_ROCM_FASTMTP",
+        "DEFAULT_LLAMA_BACKEND",
+        "MODEL_DIR",
+        "ENGINES_FILE",
+        "BACKEND_HOST",
+        "BACKEND_PORT",
+        "PROXY_HOST",
+        "PROXY_PORT",
+        "PROXY_API_KEY",
+        "DEFAULT_MAX_TOKENS",
+        "GRAMMAR_DEFAULT_MAX_TOKENS",
+        "LOG_BUFFER_MAX_BYTES",
+        "MODEL_LOAD_TIMEOUT_SECONDS",
+        "REQUEST_RESPONSE_LOG_DIR",
+        "REQUEST_RESPONSE_LOG_RETENTION_DAYS",
+        "MODEL_STARTUP_FILE",
+    )
+)
 DEFAULT_MODEL_PURPOSES = ("chat", "embeddings")
 SAVED_BACKEND_SETTING_KEYS = (
     "model",

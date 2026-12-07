@@ -410,6 +410,8 @@ def model_options(
 
         saved_settings_by_model = registry.saved_settings
 
+    if MODEL_DIR is None:
+        return []
     root = MODEL_DIR.resolve()
     if not root.exists():
         return []
@@ -483,6 +485,8 @@ def resolve_model_reference(
         return None
     if not isinstance(model, str):
         return None
+    if MODEL_DIR is None:
+        return None
 
     lookup = model_lookup(saved_settings_by_model)
     item = lookup.get(model)
@@ -547,6 +551,8 @@ def grammar_options() -> list[dict[str, Any]]:
 def validate_model_path(model: str) -> Path:
     if not model:
         raise ValueError("model is required")
+    if MODEL_DIR is None:
+        raise ValueError("MODEL_DIR is not configured")
 
     root = MODEL_DIR.resolve()
     candidate = Path(model).expanduser()

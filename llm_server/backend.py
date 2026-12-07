@@ -24,17 +24,20 @@ from .config import (
     BASE_DIR,
     DEFAULT_MODEL_PURPOSES,
     DEFAULT_LLAMA_BACKEND,
+    ENGINE_HOST,
+    ENGINES_FILE,
+    LLAMA_BIN_DIRS,
     LOG_BUFFER_MAX_BYTES,
     MODEL_LOAD_TIMEOUT_SECONDS,
     MODEL_SETTINGS_FILE,
     RECENT_MODELS_MAX,
 )
+from .engines import ENGINES, EngineDef, build_engine_launch, resolve_engine
 from .logs import BackendLogStore
 from .models import (
     normalize_backend_settings,
     resolve_llama_backend,
     resolve_model_reference,
-    resolve_model_reference_required,
 )
 from .responses import (
     model_capability_error,
@@ -96,11 +99,13 @@ class BackendInstance:
         self,
         *,
         model_id: str,
-        model_path: Path,
+        model_path: Path | None,
+        engine: EngineDef | None = None,
         aggregate_log_store: BackendLogStore,
     ) -> None:
         self.model_id = model_id
         self.model_path = model_path
+        self.engine = engine
         self.port: int | None = None
         self.backend_url: str | None = None
         self.process: asyncio.subprocess.Process | None = None
@@ -122,6 +127,10 @@ class BackendInstance:
         self._health_task: asyncio.Task[None] | None = None
         self._watch_task: asyncio.Task[None] | None = None
         self._reap: tuple[asyncio.subprocess.Process, asyncio.Task[None]] | None = None
+
+    @property
+    def exclusive(self) -> bool:
+        return self.engine is not None and self.engine.exclusive
 
     def is_running(self) -> bool:
         return self.process is not None and self.process.returncode is None
@@ -146,7 +155,9 @@ class BackendInstance:
         load = await self.log_store.load_summary()
         return {
             "model_id": self.model_id,
-            "model_path": str(self.model_path),
+            "kind": "engine" if self.engine is not None else "gguf",
+            "exclusive": self.exclusive,
+            "model_path": str(self.model_path) if self.model_path is not None else None,
             "running": running,
             "pid": process.pid if running and process else None,
             "started_at": started_at,
@@ -168,25 +179,32 @@ class BackendInstance:
         }
 
     async def spawn(self, settings: dict[str, Any], port: int) -> asyncio.subprocess.Process:
-        backend_id, llama_bin_dir = resolve_llama_backend(settings.get("backend"))
-        command = build_llama_command(
-            settings,
-            model=self.model_path,
-            port=port,
-            llama_bin_dir=llama_bin_dir,
-        )
-        env = os.environ.copy()
-        env["LD_LIBRARY_PATH"] = prepend_env_path(
-            env.get("LD_LIBRARY_PATH", ""),
-            str(llama_bin_dir.resolve()),
-        )
-        backend_url = f"http://{BACKEND_HOST}:{port}"
+        if self.engine is not None:
+            command, env = build_engine_launch(self.engine, port)
+            cwd = self.engine.cwd
+            backend_id = "engine"
+            backend_url = f"http://{ENGINE_HOST}:{port}"
+        else:
+            backend_id, llama_bin_dir = resolve_llama_backend(settings.get("backend"))
+            command = build_llama_command(
+                settings,
+                model=self.model_path,
+                port=port,
+                llama_bin_dir=llama_bin_dir,
+            )
+            env = os.environ.copy()
+            env["LD_LIBRARY_PATH"] = prepend_env_path(
+                env.get("LD_LIBRARY_PATH", ""),
+                str(llama_bin_dir.resolve()),
+            )
+            cwd = BASE_DIR
+            backend_url = f"http://{BACKEND_HOST}:{port}"
         run_id = await self.log_store.start_run()
         try:
             process = await asyncio.create_subprocess_exec(
                 *command,
                 env=env,
-                cwd=str(BASE_DIR),
+                cwd=str(cwd),
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
@@ -218,11 +236,8 @@ class BackendInstance:
     async def wait_ready(self, process: asyncio.subprocess.Process | None) -> bool:
         if process is None or self.process is not process or self.backend_url is None:
             return False
-        reachable = await wait_for_backend(
-            self.backend_url,
-            MODEL_LOAD_TIMEOUT_SECONDS,
-            process=process,
-        )
+        timeout = self.engine.load_timeout if self.engine is not None else MODEL_LOAD_TIMEOUT_SECONDS
+        reachable = await wait_for_backend(self.backend_url, timeout, process=process)
         if not reachable or self.process is not process or self.is_reaping():
             return False
         if self.run_id is not None:
@@ -323,6 +338,11 @@ class BackendRegistry:
         # Serializes process start/stop. Readiness waits happen outside this lock.
         self._process_lock = asyncio.Lock()
         self._held_ports: dict[int, int] = {}
+        if not LLAMA_BIN_DIRS and not ENGINES:
+            raise RuntimeError(
+                "No backend is configured. Set LLAMA_BIN_DIR_* to a llama.cpp build with an executable "
+                f"llama-server, or define engines in {ENGINES_FILE}."
+            )
 
     async def status(self) -> dict[str, Any]:
         async with self._lock:
@@ -426,14 +446,11 @@ class BackendRegistry:
         }
 
     async def start(self, settings: dict[str, Any], *, conflict_if_running: bool = True) -> dict[str, Any] | JSONResponse:
-        model_id, model_path = resolve_model_reference_required(
-            settings.get("model"),
-            self.saved_settings,
-        )
-        normalized_settings = normalize_backend_settings(model_id, model_path, settings)
+        model_id, model_path, engine = self._resolve_required(settings.get("model"))
+        normalized_settings = self._normalize(model_id, model_path, engine, settings)
         if normalized_settings["effective_mode"] == "rerank":
             raise ValueError("rerank models are detected but /v1/rerank is not supported")
-        instance = await self._instance_for(model_id, model_path)
+        instance = await self._instance_for(model_id, model_path, engine)
         async with self._process_lock:
             spawned = await self._spawn_locked(instance, normalized_settings, conflict_if_running)
         if isinstance(spawned, JSONResponse):
@@ -441,14 +458,11 @@ class BackendRegistry:
         return await self._finish_start(instance, normalized_settings, spawned)
 
     async def restart(self, settings: dict[str, Any]) -> dict[str, Any] | JSONResponse:
-        model_id, model_path = resolve_model_reference_required(
-            settings.get("model"),
-            self.saved_settings,
-        )
-        normalized_settings = normalize_backend_settings(model_id, model_path, settings)
+        model_id, model_path, engine = self._resolve_required(settings.get("model"))
+        normalized_settings = self._normalize(model_id, model_path, engine, settings)
         if normalized_settings["effective_mode"] == "rerank":
             raise ValueError("rerank models are detected but /v1/rerank is not supported")
-        instance = await self._instance_for(model_id, model_path)
+        instance = await self._instance_for(model_id, model_path, engine)
         async with self._process_lock:
             await self._stop_locked(instance)
             spawned = await self._spawn_locked(instance, normalized_settings, True)
@@ -461,17 +475,14 @@ class BackendRegistry:
         if stop_all:
             return await self.stop_all()
 
-        model_id, model_path = resolve_model_reference_required(
-            settings.get("model"),
-            self.saved_settings,
-        )
-        instance = await self._instance_for(model_id, model_path)
+        model_id, model_path, engine = self._resolve_required(settings.get("model"))
+        instance = await self._instance_for(model_id, model_path, engine)
         async with self._process_lock:
             was_running = await self._stop_locked(instance)
         if not was_running:
             return {
                 "ok": True,
-                "message": f"llama-server is not running for {model_id}",
+                "message": f"Backend is not running for {model_id}",
                 "status": await instance.status(),
             }
         return {"ok": True, "status": await instance.status()}
@@ -497,7 +508,7 @@ class BackendRegistry:
         if process is not None and instance.is_running() and not instance.is_reaping():
             if conflict_if_running:
                 return openai_error_response(
-                    f"llama-server is already running for {instance.model_id}",
+                    f"Backend is already running for {instance.model_id}",
                     status_code=409,
                     error_type="conflict_error",
                     code="backend_already_running",
@@ -506,7 +517,7 @@ class BackendRegistry:
         if instance.is_active():
             await self._stop_locked(instance)
 
-        port = self._allocate_port_locked()
+        port = self._allocate_port_locked(ENGINE_HOST if instance.engine is not None else BACKEND_HOST)
         return await instance.spawn(settings, port), True
 
     async def _finish_start(
@@ -555,15 +566,16 @@ class BackendRegistry:
                 "status": await self.status(),
             }
 
-        model_id, model_path = resolve_model_reference_required(model_ref, self.saved_settings)
+        model_id, model_path, engine = self._resolve_required(model_ref)
         async with self._lock:
             instance = self.instances.get(model_id)
             active_mode = instance.effective_mode if instance is not None and instance.is_active() else None
 
         if active_mode is None:
-            normalized = normalize_backend_settings(
+            normalized = self._normalize(
                 model_id,
                 model_path,
+                engine,
                 dict(self.saved_settings.get(model_id, {"model": model_id})),
             )
             active_mode = str(normalized["effective_mode"])
@@ -586,7 +598,7 @@ class BackendRegistry:
     async def logs_for(self, model_ref: str | None) -> BackendLogStore | None:
         if not model_ref:
             return self.aggregate_log_store
-        resolved = resolve_model_reference(model_ref, self.saved_settings)
+        resolved = self._resolve(model_ref)
         model_id = resolved[0] if resolved else model_ref
         async with self._lock:
             instance = self.instances.get(model_id)
@@ -600,15 +612,16 @@ class BackendRegistry:
         *,
         purpose: str,
     ) -> tuple[BackendInstance | None, JSONResponse | None]:
-        resolved = resolve_model_reference(model_ref, self.saved_settings)
+        resolved = self._resolve(model_ref)
         if resolved is not None:
-            model_id, model_path = resolved
-            instance = await self._instance_for(model_id, model_path)
+            model_id, model_path, engine = resolved
+            instance = await self._instance_for(model_id, model_path, engine)
             if not instance.is_running():
                 try:
-                    settings = normalize_backend_settings(
+                    settings = self._normalize(
                         model_id,
                         model_path,
+                        engine,
                         dict(self.saved_settings.get(model_id, {"model": model_id})),
                     )
                 except ValueError as exc:
@@ -713,7 +726,41 @@ class BackendRegistry:
         async with self._lock:
             return dict(self.default_model_ids)
 
-    async def _instance_for(self, model_id: str, model_path: Path) -> BackendInstance:
+    def _resolve(self, model_ref: Any) -> tuple[str, Path | None, EngineDef | None] | None:
+        """Resolve an explicit model name: an engine ID/alias, then a GGUF reference."""
+        if model_ref in (None, "", "local") or not isinstance(model_ref, str):
+            return None
+        engine = resolve_engine(model_ref)
+        if engine is not None:
+            return engine.id, None, engine
+        resolved = resolve_model_reference(model_ref, self.saved_settings)
+        if resolved is not None:
+            return resolved[0], resolved[1], None
+        return None
+
+    def _resolve_required(self, model_ref: Any) -> tuple[str, Path | None, EngineDef | None]:
+        resolved = self._resolve(model_ref)
+        if resolved is None:
+            raise ValueError("model must be a GGUF file under MODEL_DIR or an engine ID from engines.toml")
+        return resolved
+
+    def _normalize(
+        self,
+        model_id: str,
+        model_path: Path | None,
+        engine: EngineDef | None,
+        settings: dict[str, Any],
+    ) -> dict[str, Any]:
+        if engine is not None:
+            return {"model": model_id, "effective_mode": "chat", "effective_pooling": None, "effective_mtp": False}
+        return normalize_backend_settings(model_id, model_path, settings)
+
+    async def _instance_for(
+        self,
+        model_id: str,
+        model_path: Path | None,
+        engine: EngineDef | None = None,
+    ) -> BackendInstance:
         async with self._lock:
             instance = self.instances.get(model_id)
             if instance is not None:
@@ -721,6 +768,7 @@ class BackendRegistry:
             instance = BackendInstance(
                 model_id=model_id,
                 model_path=model_path,
+                engine=engine,
                 aggregate_log_store=self.aggregate_log_store,
             )
             self.instances[model_id] = instance
@@ -737,14 +785,14 @@ class BackendRegistry:
         else:
             self._held_ports.pop(port, None)
 
-    def _allocate_port_locked(self) -> int:
+    def _allocate_port_locked(self, host: str) -> int:
         used = {
             instance.port
             for instance in self.instances.values()
             if instance.is_active() and instance.port is not None
         }
         port = BACKEND_PORT
-        while port in used or self._held_ports.get(port) or not is_tcp_port_available(BACKEND_HOST, port):
+        while port in used or self._held_ports.get(port) or not is_tcp_port_available(host, port):
             port += 1
         return port
 

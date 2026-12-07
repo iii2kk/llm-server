@@ -16,6 +16,7 @@ from .config import (
     LLAMA_BIN_DIRS,
     MODEL_DIR,
 )
+from .engines import engine_options
 from .models import grammar_options, model_options
 from .request_logs import read_request_logs, request_log_options
 from .responses import (
@@ -38,8 +39,8 @@ async def api_models(authorization: str | None = Header(default=None)) -> JSONRe
         return auth_error
     return JSONResponse(
         {
-            "models": model_options(registry.saved_settings),
-            "model_dir": str(MODEL_DIR.resolve()),
+            "models": engine_options() + model_options(registry.saved_settings),
+            "model_dir": str(MODEL_DIR.resolve()) if MODEL_DIR is not None else "",
             "backends": [
                 {
                     "id": backend_id,
@@ -197,7 +198,7 @@ async def api_start(request: Request, authorization: str | None = Header(default
         return openai_error_response(str(exc), param="model", code="invalid_backend_settings")
     except OSError as exc:
         return openai_error_response(
-            f"Failed to start llama-server: {exc}",
+            f"Failed to start backend: {exc}",
             status_code=500,
             error_type="backend_start_error",
             code="backend_start_failed",
@@ -238,7 +239,7 @@ async def api_restart(request: Request, authorization: str | None = Header(defau
         return openai_error_response(str(exc), param="model", code="invalid_backend_settings")
     except OSError as exc:
         return openai_error_response(
-            f"Failed to start llama-server: {exc}",
+            f"Failed to start backend: {exc}",
             status_code=500,
             error_type="backend_start_error",
             code="backend_start_failed",

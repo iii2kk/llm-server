@@ -5,9 +5,11 @@ import contextlib
 import io
 import json
 import os
+import re
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -23,6 +25,7 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 import server
+from llm_server.engines import EngineDef, build_engine_launch, load_engines
 from llm_server.request_logs import (
     RequestResponseLogger,
     decode_response_body,
@@ -648,9 +651,10 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
         registry.instances = {"embedding.gguf": FakeInstance()}
 
         with (
-            patch(
-                "llm_server.backend.resolve_model_reference_required",
-                return_value=("embedding.gguf", Path("/tmp/embedding.gguf")),
+            patch.object(
+                registry,
+                "_resolve",
+                return_value=("embedding.gguf", Path("/tmp/embedding.gguf"), None),
             ),
             patch.object(registry, "_persist_settings"),
             patch.object(registry, "status", AsyncMock(return_value={})),
@@ -737,7 +741,7 @@ class EmbeddingsApiTests(unittest.TestCase):
         self.assertEqual(response.json()["error"]["code"], "unsupported_parameter")
 
     def test_embedding_response_is_forwarded(self) -> None:
-        instance = type("Instance", (), {"model_id": "embedding.gguf", "backend_url": "http://backend", "port": 18080})()
+        instance = type("Instance", (), {"model_id": "embedding.gguf", "backend_url": "http://backend", "port": 18080, "engine": None})()
         backend_response = httpx.Response(
             200,
             json={
@@ -778,7 +782,7 @@ class EmbeddingsApiTests(unittest.TestCase):
         self.assertEqual(response.json()["data"][0]["embedding"], [0.1, 0.2])
 
     def test_embedding_exchange_is_logged_by_model(self) -> None:
-        instance = type("Instance", (), {"model_id": "nested/embedding.gguf", "backend_url": "http://backend", "port": 18080})()
+        instance = type("Instance", (), {"model_id": "nested/embedding.gguf", "backend_url": "http://backend", "port": 18080, "engine": None})()
         backend_response = httpx.Response(
             200,
             json={
@@ -1090,7 +1094,6 @@ class FakeProcessTestCase(unittest.IsolatedAsyncioTestCase):
             patch("llm_server.backend.MODEL_LOAD_TIMEOUT_SECONDS", self.load_timeout),
             patch("llm_server.backend.write_saved_model_settings"),
             patch("llm_server.backend.resolve_model_reference", self._resolve_fake_model),
-            patch("llm_server.backend.resolve_model_reference_required", self._resolve_fake_model_required),
             patch("llm_server.backend.normalize_backend_settings", self._normalize_fake_settings),
             patch("llm_server.backend.resolve_llama_backend", lambda value: ("fake", Path(self.temp_dir.name))),
             patch("llm_server.backend.build_llama_command", self._fake_llama_command),
@@ -1100,6 +1103,10 @@ class FakeProcessTestCase(unittest.IsolatedAsyncioTestCase):
         for item in patches:
             item.start()
             self.addCleanup(item.stop)
+        self.engines: dict[str, EngineDef] = {}
+        item = patch("llm_server.engines.ENGINES", self.engines)
+        item.start()
+        self.addCleanup(item.stop)
         self.registry = server.BackendRegistry()
         self.registry.saved_settings = {}
         self.registry.recent_model_ids = []
@@ -1123,16 +1130,37 @@ class FakeProcessTestCase(unittest.IsolatedAsyncioTestCase):
     def add_fake_model(self, model_id: str, *args: str) -> None:
         self.fake_args[model_id] = list(args)
 
+    def add_fake_engine(
+        self,
+        engine_id: str,
+        *args: str,
+        aliases: tuple[str, ...] = (),
+        exclusive: bool = False,
+        env: dict[str, str] | None = None,
+        load_timeout: float | None = None,
+    ) -> EngineDef:
+        engine = EngineDef(
+            id=engine_id,
+            label=f"{engine_id} label",
+            command=(sys.executable, str(FAKE_ENGINE), "--host", "{host}", "--port", "{port}", "--name", engine_id, *args),
+            cwd=Path(self.temp_dir.name),
+            env=dict(env or {}),
+            aliases=aliases,
+            load_timeout=load_timeout or self.load_timeout,
+            exclusive=exclusive,
+        )
+        self.engines[engine_id] = engine
+        return engine
+
+    async def engine_debug(self, instance: server.BackendInstance) -> dict:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(f"{instance.backend_url}/debug")
+        return response.json()
+
     def _resolve_fake_model(self, model, saved_settings=None):
         if isinstance(model, str) and model in self.fake_args:
             return model, Path(self.temp_dir.name) / model
         return None
-
-    def _resolve_fake_model_required(self, model, saved_settings=None):
-        resolved = self._resolve_fake_model(model)
-        if resolved is None:
-            raise ValueError("model must be a GGUF file under MODEL_DIR")
-        return resolved
 
     def _normalize_fake_settings(self, model_id, model_path, settings):
         return {
@@ -1364,6 +1392,339 @@ class ProcessManagementTests(FakeProcessTestCase):
         self.assertTrue(await wait_until(lambda: a.log_store.load_state == "ready"))
         snapshot = await a.log_store.snapshot()
         self.assertIn("listening", "".join(entry["text"] for entry in snapshot["entries"]))
+
+
+class EngineConfigTests(unittest.TestCase):
+    def write_toml(self, text: str) -> Path:
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        path = Path(temp_dir.name) / "engines.toml"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_load_engines(self) -> None:
+        path = self.write_toml(
+            """
+[engines.yasakani-test]
+label = "YASAKANI test"
+command = ["/opt/yasakani/launch.sh"]
+env = { HOST = "{host}", PORT = "{port}", YASAKANI_API_KEY = "" }
+load_timeout = 600
+exclusive = true
+
+[engines."qwen-test"]
+cwd = "/opt/strata"
+command = ["python", "server.py", "--host", "{host}", "--port", "{port}"]
+aliases = ["qwen-short"]
+"""
+        )
+        engines = load_engines(path)
+        self.assertEqual(list(engines), ["yasakani-test", "qwen-test"])
+        yasakani = engines["yasakani-test"]
+        self.assertEqual(yasakani.label, "YASAKANI test")
+        self.assertEqual(yasakani.command, ("/opt/yasakani/launch.sh",))
+        self.assertEqual(yasakani.env["YASAKANI_API_KEY"], "")
+        self.assertEqual(yasakani.load_timeout, 600)
+        self.assertTrue(yasakani.exclusive)
+        self.assertEqual(yasakani.cwd, server.BASE_DIR)
+        qwen = engines["qwen-test"]
+        self.assertEqual(qwen.label, "qwen-test")
+        self.assertEqual(qwen.aliases, ("qwen-short",))
+        self.assertEqual(qwen.cwd, Path("/opt/strata"))
+        self.assertEqual(qwen.load_timeout, server.MODEL_LOAD_TIMEOUT_SECONDS)
+        self.assertFalse(qwen.exclusive)
+
+        self.assertEqual(load_engines(path.parent / "missing.toml"), {})
+
+    def test_load_engines_rejects_invalid_definitions(self) -> None:
+        cases = {
+            "unknown key": '[engines.a]\ncommand = ["x"]\nhealth = "/health"\n',
+            "empty command": "[engines.a]\ncommand = []\n",
+            "missing command": '[engines.a]\nlabel = "a"\n',
+            "duplicate alias": '[engines.a]\ncommand = ["x"]\naliases = ["b"]\n[engines.b]\ncommand = ["x"]\n',
+            "alias equals own id": '[engines.a]\ncommand = ["x"]\naliases = ["a"]\n',
+            "local id": '[engines.local]\ncommand = ["x"]\n',
+            "local alias": '[engines.a]\ncommand = ["x"]\naliases = ["local"]\n',
+            "gguf id": '[engines."model.GGUF"]\ncommand = ["x"]\n',
+            "gguf alias": '[engines.a]\ncommand = ["x"]\naliases = ["b.gguf"]\n',
+            "empty id": '[engines.""]\ncommand = ["x"]\n',
+        }
+        for name, text in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaises(RuntimeError):
+                    load_engines(self.write_toml(text))
+
+    def test_build_engine_launch(self) -> None:
+        engine = EngineDef(
+            id="engine-a",
+            label="Engine A",
+            command=("serve", "--host", "{host}", "--port", "{port}", "--template", "{not_a_placeholder}"),
+            cwd=Path("/tmp"),
+            env={"PORT": "{port}", "HOST": "{host}", "SHARED": "from-definition"},
+            aliases=(),
+            load_timeout=10,
+            exclusive=False,
+        )
+        parent_env = {
+            "BACKEND_HOST": "0.0.0.0",
+            "MODEL_DIR": "/models/from-shell",
+            "PROXY_API_KEY": "proxy-secret",
+            "CUDA_VISIBLE_DEVICES": "1",
+            "SHARED": "from-parent",
+        }
+        with patch.dict(os.environ, parent_env):
+            command, env = build_engine_launch(engine, 9123)
+
+        self.assertEqual(
+            command,
+            ["serve", "--host", "127.0.0.1", "--port", "9123", "--template", "{not_a_placeholder}"],
+        )
+        self.assertEqual(env["HOST"], "127.0.0.1")
+        self.assertEqual(env["PORT"], "9123")
+        self.assertNotIn("MODEL_DIR", env)
+        self.assertNotIn("PROXY_API_KEY", env)
+        self.assertNotIn("BACKEND_HOST", env)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "1")
+        self.assertEqual(env["SHARED"], "from-definition")
+
+    def test_proxy_env_names_cover_config_and_app(self) -> None:
+        package = Path(server.__file__).resolve().parent / "llm_server"
+        names: set[str] = set()
+        for filename in ("config.py", "app.py"):
+            source = (package / filename).read_text(encoding="utf-8")
+            names.update(re.findall(r'(?:os\.getenv|required_env)\(\s*"([A-Z0-9_]+)"', source))
+        self.assertIn("MODEL_DIR", names)
+        self.assertIn("MODEL_STARTUP_FILE", names)
+        self.assertEqual(names - server.PROXY_ENV_NAMES, set())
+
+    def run_import(self, env_overrides: dict[str, str]) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env.update(env_overrides)
+        return subprocess.run(
+            [sys.executable, "-c", "import server; from llm_server.engines import ENGINES; print(len(ENGINES), repr(server.MODEL_DIR))"],
+            cwd=Path(server.__file__).resolve().parent,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def test_config_without_llama_backends(self) -> None:
+        no_llama = {
+            "LLAMA_BIN_DIR": "",
+            "LLAMA_BIN_DIR_CUDA": "",
+            "LLAMA_BIN_DIR_VULKAN": "",
+            "LLAMA_BIN_DIR_ROCM": "",
+            "LLAMA_BIN_DIR_ROCM_FASTMTP": "",
+            "MODEL_DIR": "",
+        }
+        path = self.write_toml('[engines.only-engine]\ncommand = ["/bin/true"]\n')
+        result = self.run_import({**no_llama, "ENGINES_FILE": str(path)})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "1 None")
+
+        result = self.run_import({**no_llama, "ENGINES_FILE": str(path.parent / "missing.toml")})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("No backend is configured", result.stderr)
+
+
+class EngineResolutionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        server.GGUF_METADATA_CACHE.clear()
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        root = Path(self.temp_dir.name)
+        (root / "nested").mkdir()
+        write_gguf(root / "nested" / "chat.gguf", [("general.architecture", 8, "llama")])
+        engine = EngineDef(
+            id="engine-a",
+            label="Engine A",
+            command=("serve",),
+            cwd=root,
+            env={},
+            aliases=("short-a",),
+            load_timeout=10,
+            exclusive=True,
+        )
+        for item in (
+            patch("llm_server.models.MODEL_DIR", root),
+            patch("llm_server.engines.ENGINES", {"engine-a": engine}),
+        ):
+            item.start()
+            self.addCleanup(item.stop)
+        self.registry = server.BackendRegistry()
+        self.registry.saved_settings = {}
+        self.engine = engine
+        self.root = root
+
+    def test_engine_and_gguf_resolution(self) -> None:
+        self.assertEqual(self.registry._resolve("engine-a"), ("engine-a", None, self.engine))
+        self.assertEqual(self.registry._resolve("short-a"), ("engine-a", None, self.engine))
+        chat = (self.root / "nested" / "chat.gguf").resolve()
+        self.assertEqual(self.registry._resolve("nested/chat.gguf"), ("nested/chat.gguf", chat, None))
+        self.assertEqual(self.registry._resolve("chat.gguf"), ("nested/chat.gguf", chat, None))
+        self.assertEqual(self.registry._resolve(str(chat)), ("nested/chat.gguf", chat, None))
+        for ref in (None, "", "local", "unknown", 3):
+            with self.subTest(ref=ref):
+                self.assertIsNone(self.registry._resolve(ref))
+
+    def test_model_lists_include_engines(self) -> None:
+        async def fetch() -> tuple[dict, dict]:
+            with patch("llm_server.openai_api.registry", self.registry), patch("llm_server.admin_api.registry", self.registry):
+                v1 = await server.v1_models(None)
+                api = await server.api_models(None)
+            self.assertEqual(v1.status_code, 200)
+            self.assertEqual(api.status_code, 200)
+            return response_json(v1), response_json(api)
+
+        v1, api = asyncio.run(fetch())
+        self.assertEqual([item["id"] for item in v1["data"]], ["engine-a", "nested/chat.gguf"])
+        self.assertEqual(
+            v1["data"][0],
+            {
+                "id": "engine-a",
+                "object": "model",
+                "created": 0,
+                "owned_by": "local",
+                "architecture": None,
+                "pooling": None,
+                "embedding_dimensions": None,
+                "detected_mode": "chat",
+                "effective_mode": "chat",
+                "capabilities": ["chat"],
+            },
+        )
+        self.assertEqual(api["models"][0]["kind"], "engine")
+        self.assertEqual(api["models"][0]["display_name"], "Engine A")
+        self.assertTrue(api["models"][0]["exclusive"])
+        self.assertEqual(api["models"][1]["relative_path"], "nested/chat.gguf")
+
+        with patch("llm_server.models.MODEL_DIR", None), patch("llm_server.admin_api.MODEL_DIR", None):
+            v1, api = asyncio.run(fetch())
+        self.assertEqual([item["id"] for item in v1["data"]], ["engine-a"])
+        self.assertEqual([item["relative_path"] for item in api["models"]], ["engine-a"])
+        self.assertEqual(api["model_dir"], "")
+
+
+class EngineProcessTests(FakeProcessTestCase):
+    async def test_engine_start_forward_and_stop(self) -> None:
+        self.add_fake_engine("engine-a", aliases=("short-a",), env={"ENGINE_FLAG": "{port}"})
+        with patch.dict(os.environ, {"MODEL_DIR": "/models/from-shell", "PROXY_API_KEY": "x", "KEEP_ME": "1"}):
+            response = await server.chat_completions(
+                make_request("/v1/chat/completions", {"model": "short-a", "messages": []}),
+                None,
+            )
+        self.assertEqual(response.status_code, 200)
+        body = response_json(response)
+        self.assertEqual(body["engine"], "engine-a")
+        self.assertEqual(body["json"]["model"], "engine-a")
+        instance = self.registry.instances["engine-a"]
+        self.assertTrue(instance.backend_url.startswith("http://127.0.0.1:"))
+        status = await instance.status()
+        self.assertEqual(status["kind"], "engine")
+        self.assertEqual(status["backend"], "engine")
+        self.assertIsNone(status["model_path"])
+
+        debug = await self.engine_debug(instance)
+        self.assertEqual(debug["cwd"], self.temp_dir.name)
+        self.assertEqual(debug["env"]["ENGINE_FLAG"], str(instance.port))
+        self.assertEqual(debug["env"]["KEEP_ME"], "1")
+        self.assertNotIn("MODEL_DIR", debug["env"])
+        self.assertNotIn("PROXY_API_KEY", debug["env"])
+        self.assertEqual(debug["argv"][debug["argv"].index("--host") + 1], "127.0.0.1")
+
+        pgid = instance.pgid
+        result = await self.registry.stop({"model": "engine-a"})
+        self.assertTrue(result["ok"])
+        self.assertFalse(process_group_exists(pgid))
+
+        response = await server.embeddings(
+            make_request("/v1/embeddings", {"model": "engine-a", "input": "x"}),
+            None,
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response_json(response)["error"]["code"], "model_not_embedding_capable")
+
+    async def test_default_max_tokens_only_for_gguf(self) -> None:
+        self.add_fake_engine("engine-a")
+        self.add_fake_model("chat.gguf")
+
+        async def forwarded(payload: dict) -> dict:
+            response = await server.chat_completions(make_request("/v1/chat/completions", payload), None)
+            self.assertEqual(response.status_code, 200, response.body)
+            return response_json(response)["json"]
+
+        gguf = await forwarded({"model": "chat.gguf", "messages": []})
+        self.assertEqual(gguf["max_tokens"], server.DEFAULT_MAX_TOKENS)
+        gguf = await forwarded({"model": "chat.gguf", "messages": [], "grammar": "root ::= \"a\""})
+        self.assertEqual(gguf["max_tokens"], server.GRAMMAR_DEFAULT_MAX_TOKENS)
+        gguf = await forwarded({"model": "chat.gguf", "messages": [], "max_tokens": 7})
+        self.assertEqual(gguf["max_tokens"], 7)
+        engine = await forwarded({"model": "engine-a", "messages": []})
+        self.assertNotIn("max_tokens", engine)
+
+    async def test_authorization_is_not_forwarded_to_engines(self) -> None:
+        self.add_fake_engine("engine-a")
+        self.add_fake_model("chat.gguf")
+        headers = {"Authorization": "Bearer proxy-secret"}
+        with patch("llm_server.responses.PROXY_API_KEY", "proxy-secret"):
+            engine = await server.chat_completions(
+                make_request("/v1/chat/completions", {"model": "engine-a", "messages": []}, headers),
+                headers["Authorization"],
+            )
+            gguf = await server.chat_completions(
+                make_request("/v1/chat/completions", {"model": "chat.gguf", "messages": []}, headers),
+                headers["Authorization"],
+            )
+        self.assertEqual(engine.status_code, 200)
+        self.assertNotIn("authorization", response_json(engine)["headers"])
+        self.assertEqual(response_json(gguf)["headers"]["authorization"], "Bearer proxy-secret")
+
+    async def test_stream_is_relayed_incrementally(self) -> None:
+        self.add_fake_engine("engine-a")
+        response = await server.chat_completions(
+            make_request(
+                "/v1/chat/completions",
+                {"model": "engine-a", "messages": [], "stream": True, "fake_delay": 1.5},
+            ),
+            None,
+        )
+        self.assertEqual(response.status_code, 200)
+        chunks = []
+        first_at = None
+        async for chunk in response.body_iterator:
+            if first_at is None:
+                first_at = time.monotonic()
+            chunks.append(chunk)
+        finished_at = time.monotonic()
+        self.assertGreaterEqual(finished_at - first_at, 1.0)
+        self.assertIn(b"Hel", chunks[0])
+        self.assertIn(b"[DONE]", b"".join(chunks))
+        self.assertEqual(self.registry._held_ports, {})
+
+    async def test_admin_api_resolution_errors_do_not_stop_models(self) -> None:
+        self.add_fake_engine("engine-a")
+        instance = await self.start_ready("engine-a")
+        for handler, path, payload in (
+            (server.api_start, "/api/start", {"model": "missing"}),
+            (server.api_restart, "/api/restart", {"model": "missing"}),
+            (server.api_stop, "/api/stop", {"model": "missing"}),
+            (server.api_default_model, "/api/default-model", {"model": "missing"}),
+        ):
+            with self.subTest(path=path):
+                response = await handler(make_request(path, payload), None)
+                self.assertEqual(response.status_code, 400)
+                self.assertTrue(instance.is_running())
+
+        await self.registry.set_default_model({"model": "engine-a"})
+        self.assertEqual(self.registry.default_model_ids, {"chat": "engine-a"})
+        response = await server.api_default_model(make_request("/api/default-model", {"purpose": "chat"}), None)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.registry.default_model_ids, {})
+
+        response = await server.api_stop(make_request("/api/stop"), None)
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(instance.is_active())
 
 
 if __name__ == "__main__":
