@@ -20,10 +20,16 @@ MAX_LOG_LIMIT = 500
 DEFAULT_LOG_LIMIT = 100
 
 
-def decode_response_body(content: bytes, content_type: str | None = None) -> Any:
+def decode_response_body(content: bytes, content_type: str | None = None, endpoint: str | None = None) -> Any:
     text = content.decode("utf-8", errors="replace")
     if _is_sse_content(text, content_type):
-        return _decode_sse_response_body(text)
+        # The stream format is chosen by the request path, not by the events' "type"
+        # (Maya sends {"type": "error"} in Responses streams too).
+        if endpoint == "/v1/messages":
+            return _decode_anthropic_stream(text)
+        if endpoint == "/v1/responses":
+            return _decode_responses_stream(text)
+        return _decode_chat_stream(text)
     if "json" in (content_type or "").lower():
         try:
             return json.loads(text)
@@ -33,6 +39,17 @@ def decode_response_body(content: bytes, content_type: str | None = None) -> Any
         return json.loads(text)
     except json.JSONDecodeError:
         return text
+
+
+def stream_log_error(decoded: Any, content_type: str | None) -> str | None:
+    """Error to record for a finished stream: a failure event, or a missing terminal event."""
+    if isinstance(decoded, dict) and decoded.get("error") is not None:
+        return "stream_error_event"
+    if "text/event-stream" not in (content_type or "").lower():
+        return None
+    if isinstance(decoded, dict) and decoded.get("done"):
+        return None
+    return "stream_incomplete"
 
 
 def request_log_options(log_dir: Path = REQUEST_RESPONSE_LOG_DIR) -> dict[str, Any]:
@@ -321,7 +338,7 @@ def _compact_value(value: Any, *, depth: int) -> Any:
         return [_compact_value(item, depth=depth + 1) for item in value]
     if isinstance(value, str):
         if value.startswith("data:"):
-            decoded = _decode_sse_response_body(value)
+            decoded = _decode_chat_stream(value)
             if decoded != value:
                 return _compact_value(decoded, depth=depth + 1)
         if _looks_like_large_data(value):
@@ -357,13 +374,14 @@ def _is_sse_content(text: str, content_type: str | None = None) -> bool:
     return "text/event-stream" in (content_type or "").lower() or text.startswith("data:")
 
 
-def _decode_sse_response_body(text: str) -> Any:
+def _decode_chat_stream(text: str) -> Any:
     events = _sse_data_events(text)
     if not events:
         return text
 
     choices: dict[int, dict[str, Any]] = {}
     usage: Any = None
+    error: Any = None
     done = False
     chunk_count = 0
     metadata: dict[str, Any] = {
@@ -388,6 +406,8 @@ def _decode_sse_response_body(text: str) -> Any:
                 metadata[key] = chunk[key]
         if isinstance(chunk.get("usage"), dict):
             usage = chunk["usage"]
+        if chunk.get("error") is not None:
+            error = chunk["error"]
 
         for raw_choice in chunk.get("choices") or []:
             if not isinstance(raw_choice, dict):
@@ -420,6 +440,120 @@ def _decode_sse_response_body(text: str) -> Any:
     result["choices"] = [choices[index] for index in sorted(choices)]
     if usage is not None:
         result["usage"] = usage
+    if error is not None:
+        result["error"] = error
+    return result
+
+
+def _sse_json_events(text: str) -> list[dict[str, Any]]:
+    chunks = []
+    for event in _sse_data_events(text):
+        try:
+            chunk = json.loads(event)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(chunk, dict):
+            chunks.append(chunk)
+    return chunks
+
+
+def _decode_anthropic_stream(text: str) -> Any:
+    """Rebuild one Anthropic Message from message_start / content_block_* / message_delta events."""
+    chunks = _sse_json_events(text)
+    if not chunks:
+        return text
+
+    message: dict[str, Any] = {}
+    blocks: dict[int, dict[str, Any]] = {}
+    partial_json: dict[int, str] = {}
+    error: Any = None
+    done = False
+
+    for chunk in chunks:
+        event_type = chunk.get("type")
+        index = chunk.get("index") if isinstance(chunk.get("index"), int) else 0
+        if event_type == "message_start" and isinstance(chunk.get("message"), dict):
+            message = dict(chunk["message"])
+        elif event_type == "content_block_start" and isinstance(chunk.get("content_block"), dict):
+            blocks[index] = dict(chunk["content_block"])
+        elif event_type == "content_block_delta" and isinstance(chunk.get("delta"), dict):
+            delta = chunk["delta"]
+            block = blocks.setdefault(index, {})
+            delta_type = delta.get("type")
+            if delta_type == "text_delta":
+                block["text"] = f"{block.get('text', '')}{delta.get('text', '')}"
+            elif delta_type == "thinking_delta":
+                block["thinking"] = f"{block.get('thinking', '')}{delta.get('thinking', '')}"
+            elif delta_type == "signature_delta":
+                block["signature"] = f"{block.get('signature', '')}{delta.get('signature', '')}"
+            elif delta_type == "input_json_delta":
+                partial_json[index] = f"{partial_json.get(index, '')}{delta.get('partial_json', '')}"
+        elif event_type == "message_delta":
+            if isinstance(chunk.get("delta"), dict):
+                message.update(chunk["delta"])
+            if isinstance(chunk.get("usage"), dict):
+                usage = message.get("usage") if isinstance(message.get("usage"), dict) else {}
+                message["usage"] = {**usage, **chunk["usage"]}
+        elif event_type == "message_stop":
+            done = True
+        elif event_type == "error":
+            error = chunk.get("error") if chunk.get("error") is not None else chunk
+
+    for index, raw in partial_json.items():
+        try:
+            blocks[index]["input"] = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            blocks[index]["input"] = raw
+
+    result = dict(message)
+    result["content"] = [blocks[index] for index in sorted(blocks)]
+    result["stream"] = True
+    result["chunks"] = len(chunks)
+    result["done"] = done
+    if error is not None:
+        result["error"] = error
+    return result
+
+
+def _decode_responses_stream(text: str) -> Any:
+    """Use the final response object; keep the streamed text if the stream was cut short."""
+    chunks = _sse_json_events(text)
+    if not chunks:
+        return text
+
+    response: dict[str, Any] = {}
+    output_text = ""
+    error: Any = None
+    done = False
+    completed = False
+
+    for chunk in chunks:
+        event_type = chunk.get("type")
+        if isinstance(chunk.get("response"), dict) and str(event_type).startswith("response."):
+            response = dict(chunk["response"])
+        if event_type == "response.output_text.delta" and isinstance(chunk.get("delta"), str):
+            output_text += chunk["delta"]
+        elif event_type in ("response.completed", "response.incomplete"):
+            done = True
+            completed = True
+        elif event_type == "response.failed":
+            done = True
+            error = response.get("error") or {"type": "response.failed"}
+        elif event_type == "error":
+            if chunk.get("error") is not None:
+                error = chunk["error"]
+            else:
+                error = {key: value for key, value in chunk.items() if key != "type"}
+
+    result = dict(response)
+    if not completed:
+        # Cut short or failed: keep the text streamed so far.
+        result["output_text"] = output_text
+    result["stream"] = True
+    result["chunks"] = len(chunks)
+    result["done"] = done
+    if error is not None:
+        result["error"] = error
     return result
 
 

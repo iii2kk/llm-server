@@ -25,12 +25,14 @@ from fastapi.testclient import TestClient
 from starlette.requests import Request
 
 import server
+from llm_server import openai_api
 from llm_server.engines import EngineDef, build_engine_launch, load_engines
 from llm_server.request_logs import (
     RequestResponseLogger,
     decode_response_body,
     read_request_logs,
     request_log_options,
+    stream_log_error,
 )
 
 
@@ -1032,19 +1034,26 @@ def process_group_exists(pgid: int) -> bool:
     return True
 
 
-def make_request(path: str, payload: object = None, headers: dict[str, str] | None = None) -> Request:
+def make_request(
+    path: str,
+    payload: object = None,
+    headers: dict[str, str] | None = None,
+    *,
+    method: str = "POST",
+    query: str = "",
+) -> Request:
     body = b"" if payload is None else json.dumps(payload).encode()
     raw_headers = [(b"content-type", b"application/json")]
     raw_headers.extend((key.lower().encode(), value.encode()) for key, value in (headers or {}).items())
     scope = {
         "type": "http",
         "http_version": "1.1",
-        "method": "POST",
+        "method": method,
         "scheme": "http",
         "path": path,
         "raw_path": path.encode(),
         "root_path": "",
-        "query_string": b"",
+        "query_string": query.encode(),
         "headers": raw_headers,
         "client": ("127.0.0.1", 50000),
         "server": ("127.0.0.1", 8000),
@@ -1805,6 +1814,240 @@ class ExclusiveStartTests(FakeProcessTestCase):
         c_result = await self.registry.start({"model": "c"})
         self.assertTrue(c_result["backend_reachable"])
         self.assertEqual((await self.engine_debug(c))["received"], [])
+
+
+ANTHROPIC_STREAM = (
+    'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant",'
+    '"model":"engine-a","content":[],"stop_reason":null,"usage":{"input_tokens":5,"output_tokens":0}}}\n\n'
+    'event: ping\ndata: {"type":"ping"}\n\n'
+    'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n'
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}\n\n'
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n'
+    'event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n'
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hel"}}\n\n'
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"lo"}}\n\n'
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n'
+    'event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"get_weather","input":{}}}\n\n'
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\\"city\\": "}}\n\n'
+    'event: content_block_delta\ndata: {"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\\"Tokyo\\"}"}}\n\n'
+    'event: content_block_stop\ndata: {"type":"content_block_stop","index":2}\n\n'
+    'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":9}}\n\n'
+    'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+)
+RESPONSES_STREAM = (
+    'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","object":"response","status":"in_progress","output":[]}}\n\n'
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"Hel"}\n\n'
+    'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"lo"}\n\n'
+    'event: response.completed\ndata: {"type":"response.completed","response":{"id":"resp_1","object":"response","status":"completed",'
+    '"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}],'
+    '"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}\n\n'
+)
+
+
+class StreamDecodeTests(unittest.TestCase):
+    def test_anthropic_stream_is_rebuilt(self) -> None:
+        decoded = decode_response_body(ANTHROPIC_STREAM.encode(), "text/event-stream", "/v1/messages")
+        self.assertTrue(decoded["done"])
+        self.assertEqual(decoded["id"], "msg_1")
+        self.assertEqual(decoded["stop_reason"], "tool_use")
+        self.assertEqual(decoded["usage"], {"input_tokens": 5, "output_tokens": 9})
+        self.assertEqual(
+            decoded["content"],
+            [
+                {"type": "thinking", "thinking": "hmm"},
+                {"type": "text", "text": "Hello"},
+                {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Tokyo"}},
+            ],
+        )
+        self.assertNotIn("error", decoded)
+        self.assertIsNone(stream_log_error(decoded, "text/event-stream"))
+
+        first_event = ANTHROPIC_STREAM.split("\n\n")[0] + "\n\n"
+        cut = decode_response_body(first_event.encode(), "text/event-stream", "/v1/messages")
+        self.assertFalse(cut["done"])
+        self.assertEqual(cut["content"], [])
+        self.assertEqual(cut["usage"]["input_tokens"], 5)
+        self.assertEqual(stream_log_error(cut, "text/event-stream"), "stream_incomplete")
+
+    def test_responses_stream_is_rebuilt(self) -> None:
+        decoded = decode_response_body(RESPONSES_STREAM.encode(), "text/event-stream", "/v1/responses")
+        self.assertTrue(decoded["done"])
+        self.assertEqual(decoded["status"], "completed")
+        self.assertEqual(decoded["output"][0]["content"][0]["text"], "Hello")
+        self.assertEqual(decoded["usage"]["total_tokens"], 7)
+        self.assertNotIn("output_text", decoded)
+
+        cut_text = "\n\n".join(RESPONSES_STREAM.split("\n\n")[:3]) + "\n\n"
+        cut = decode_response_body(cut_text.encode(), "text/event-stream", "/v1/responses")
+        self.assertFalse(cut["done"])
+        self.assertEqual(cut["output_text"], "Hello")
+        self.assertEqual(stream_log_error(cut, "text/event-stream"), "stream_incomplete")
+
+    def test_stream_failure_events(self) -> None:
+        cases = [
+            ("/v1/chat/completions", 'data: {"error":{"message":"boom"}}\n\n'),
+            ("/v1/messages", 'event: error\ndata: {"type":"error","error":{"type":"overloaded_error","message":"boom"}}\n\n'),
+            ("/v1/responses", 'data: {"type":"response.failed","response":{"id":"r","status":"failed","error":{"code":"x","message":"boom"}}}\n\n'),
+            ("/v1/responses", 'data: {"type":"error","code":"x","message":"boom"}\n\n'),
+        ]
+        for endpoint, text in cases:
+            with self.subTest(endpoint=endpoint, text=text):
+                decoded = decode_response_body(text.encode(), "text/event-stream", endpoint)
+                self.assertIn("boom", json.dumps(decoded["error"]))
+                self.assertEqual(stream_log_error(decoded, "text/event-stream"), "stream_error_event")
+
+
+class AuthTests(unittest.TestCase):
+    def test_x_api_key_is_accepted_only_by_v1_routes(self) -> None:
+        client = TestClient(server.app)
+        with (
+            patch("llm_server.responses.PROXY_API_KEY", "proxy-secret"),
+            patch.object(
+                server.registry,
+                "backend_for_request",
+                AsyncMock(return_value=(None, server.openai_error_response("none", status_code=503))),
+            ),
+        ):
+            self.assertEqual(client.get("/v1/models", headers={"x-api-key": "proxy-secret"}).status_code, 200)
+            self.assertEqual(
+                client.get("/v1/models", headers={"Authorization": "Bearer proxy-secret"}).status_code, 200
+            )
+            self.assertEqual(client.get("/v1/models", headers={"x-api-key": "wrong"}).status_code, 401)
+            self.assertEqual(client.get("/v1/models").status_code, 401)
+            for path in ("/v1/messages", "/v1/messages/count_tokens", "/v1/responses", "/v1/chat/completions"):
+                with self.subTest(path=path):
+                    ok = client.post(path, json={"model": "x"}, headers={"x-api-key": "proxy-secret"})
+                    self.assertEqual(ok.status_code, 503)
+                    bearer = client.post(path, json={"model": "x"}, headers={"Authorization": "Bearer proxy-secret"})
+                    self.assertEqual(bearer.status_code, 503)
+                    wrong = client.post(path, json={"model": "x"}, headers={"x-api-key": "wrong"})
+                    self.assertEqual(wrong.status_code, 401)
+                    self.assertEqual(wrong.json()["error"]["code"], "invalid_api_key")
+
+            self.assertEqual(client.get("/api/status", headers={"x-api-key": "proxy-secret"}).status_code, 401)
+
+            async def logs_stream(query: str):
+                return await server.api_logs_stream(make_request("/api/logs/stream", method="GET", query=query), None)
+
+            self.assertEqual(asyncio.run(logs_stream("api_key=proxy-secret")).status_code, 200)
+            self.assertEqual(asyncio.run(logs_stream("api_key=wrong")).status_code, 401)
+
+
+class PassThroughApiTests(FakeProcessTestCase):
+    def log_record(self, tag: str) -> dict:
+        records = read_request_logs(log_dir=self.request_logger.log_dir, limit=500)["records"]
+        matches = [item["record"] for item in records if item["record"]["request"].get("fake_tag") == tag]
+        self.assertEqual(len(matches), 1, tag)
+        return matches[0]
+
+    async def post(self, path: str, payload: dict, headers: dict[str, str] | None = None):
+        handlers = {
+            "/v1/chat/completions": server.chat_completions,
+            "/v1/messages": openai_api.messages,
+            "/v1/messages/count_tokens": openai_api.messages_count_tokens,
+            "/v1/responses": openai_api.create_response,
+        }
+        return await handlers[path](make_request(path, payload, headers), None)
+
+    async def read_body(self, response) -> bytes:
+        if hasattr(response, "body_iterator"):
+            return b"".join([chunk async for chunk in response.body_iterator])
+        return response.body
+
+    async def direct_body(self, instance: server.BackendInstance, path: str, payload: dict) -> bytes:
+        async with httpx.AsyncClient() as client:
+            response = await client.post(f"{instance.backend_url}{path}", json=payload)
+        return response.content
+
+    async def test_messages_and_responses_are_forwarded_unchanged(self) -> None:
+        self.add_fake_engine("engine-a")
+        self.add_fake_model("chat.gguf")
+        headers = {"anthropic-version": "2023-06-01", "anthropic-beta": "tools-2024"}
+        for path in ("/v1/messages", "/v1/responses"):
+            for model in ("engine-a", "chat.gguf"):
+                with self.subTest(path=path, model=model):
+                    payload = {"model": model, "messages": [{"role": "user", "content": "hi"}], "fake_tag": f"{path}{model}"}
+                    response = await self.post(path, payload, headers)
+                    self.assertEqual(response.status_code, 200)
+                    body = response_json(response)
+                    self.assertEqual(body["path"], path)
+                    self.assertEqual(body["json"], payload)
+                    self.assertNotIn("max_tokens", body["json"])
+                    self.assertEqual(body["headers"]["anthropic-version"], "2023-06-01")
+                    self.assertEqual(body["headers"]["anthropic-beta"], "tools-2024")
+
+                    stream_payload = {**payload, "stream": True, "fake_tag": f"stream{path}{model}"}
+                    response = await self.post(path, stream_payload)
+                    self.assertEqual(response.status_code, 200)
+                    received = await self.read_body(response)
+                    instance = self.registry.instances[model]
+                    self.assertEqual(received, await self.direct_body(instance, path, stream_payload))
+                    record = self.log_record(f"stream{path}{model}")
+                    self.assertNotIn("error", record)
+                    self.assertEqual(record["status"], "success")
+                    self.assertTrue(record["response"]["body"]["done"])
+                    self.assertNotIn("max_tokens", record["request"])
+
+        record = self.log_record("/v1/messagesengine-a")
+        self.assertEqual(record["endpoint"], "/v1/messages")
+
+    async def test_unsupported_path_error_is_returned_unchanged(self) -> None:
+        self.add_fake_engine("engine-a")
+        response = await self.post(
+            "/v1/messages/count_tokens",
+            {"model": "engine-a", "messages": [], "fake_tag": "count"},
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.headers["content-type"], "text/plain; charset=utf-8")
+        self.assertEqual(response.body, b"Not Found: fake engine does not support this path")
+        record = self.log_record("count")
+        self.assertEqual(record["status"], "error")
+        self.assertEqual(record["response"]["status_code"], 404)
+        self.assertEqual(record["response"]["body"], "Not Found: fake engine does not support this path")
+
+        response = await self.post(
+            "/v1/chat/completions",
+            {"model": "engine-a", "messages": [], "fake_plain_404": True, "fake_tag": "chat404"},
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.headers["content-type"], "application/json")
+        self.assertEqual(response_json(response)["error"]["code"], "backend_error")
+        self.assertIn("Not Found", response_json(response)["error"]["message"])
+
+    async def test_stream_failures_and_truncation_are_logged(self) -> None:
+        self.add_fake_engine("engine-a")
+        cases = [
+            ("/v1/chat/completions", "ok", None),
+            ("/v1/chat/completions", "error", "stream_error_event"),
+            ("/v1/chat/completions", "error_first", "stream_error_event"),
+            ("/v1/chat/completions", "truncate", "stream_incomplete"),
+            ("/v1/messages", "ok", None),
+            ("/v1/messages", "error", "stream_error_event"),
+            ("/v1/messages", "error_first", "stream_error_event"),
+            ("/v1/messages", "truncate", "stream_incomplete"),
+            ("/v1/responses", "ok", None),
+            ("/v1/responses", "error", "stream_error_event"),
+            ("/v1/responses", "error_first", "stream_error_event"),
+            ("/v1/responses", "error_no_key", "stream_error_event"),
+            ("/v1/responses", "truncate", "stream_incomplete"),
+        ]
+        for path, variant, expected_error in cases:
+            with self.subTest(path=path, variant=variant):
+                tag = f"{path}-{variant}"
+                payload = {"model": "engine-a", "messages": [], "stream": True, "fake_stream": variant, "fake_tag": tag}
+                response = await self.post(path, payload)
+                self.assertEqual(response.status_code, 200)
+                received = await self.read_body(response)
+                instance = self.registry.instances["engine-a"]
+                self.assertEqual(received, await self.direct_body(instance, path, payload))
+                record = self.log_record(tag)
+                self.assertEqual(record.get("error"), expected_error)
+                self.assertEqual(record["status"], "error" if expected_error else "success")
+                body = record["response"]["body"]
+                if variant in ("ok", "error", "truncate"):
+                    text = json.dumps(body)
+                    self.assertTrue("Hel" in text or "Hello" in text, text)
+        self.assertEqual(self.registry._held_ports, {})
 
 
 if __name__ == "__main__":

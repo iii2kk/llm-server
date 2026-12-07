@@ -52,8 +52,11 @@ def model_capability_error(model_id: str, effective_mode: str, purpose: str) -> 
     return openai_error_response(message, param="model", code=code)
 
 
-def require_auth(authorization: str | None) -> JSONResponse | None:
+def require_auth(authorization: str | None, x_api_key: str | None = None) -> JSONResponse | None:
+    """Check the proxy key. Only /v1/* handlers pass x_api_key (Anthropic-style clients)."""
     if not PROXY_API_KEY:
+        return None
+    if x_api_key is not None and x_api_key == PROXY_API_KEY:
         return None
     expected = f"Bearer {PROXY_API_KEY}"
     if authorization != expected:
@@ -134,7 +137,7 @@ def apply_default_max_tokens(payload: dict[str, Any], uses_grammar: bool) -> Non
 
 def forward_headers(request: Request) -> dict[str, str]:
     headers: dict[str, str] = {}
-    for name in ("authorization", "x-request-id"):
+    for name in ("authorization", "x-request-id", "anthropic-version", "anthropic-beta"):
         value = request.headers.get(name)
         if value:
             headers[name] = value

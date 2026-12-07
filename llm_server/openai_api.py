@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 from fastapi import APIRouter, Header, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .backend import registry
 from .config import (
@@ -21,7 +21,7 @@ from .config import (
 )
 from .engines import engine_options
 from .models import grammar_options, model_options
-from .request_logs import decode_response_body, request_logger
+from .request_logs import decode_response_body, request_logger, stream_log_error
 from .responses import (
     apply_default_max_tokens,
     backend_error_response,
@@ -68,8 +68,9 @@ def _log_exchange(
 async def _read_json_object(
     request: Request,
     authorization: str | None,
+    x_api_key: str | None = None,
 ) -> tuple[dict[str, Any] | None, JSONResponse | None]:
-    auth_error = require_auth(authorization)
+    auth_error = require_auth(authorization, x_api_key)
     if auth_error:
         return None, auth_error
 
@@ -91,6 +92,7 @@ async def _forward(
     endpoint: str,
     request_id: str,
     started_at: float,
+    raw_errors: bool = False,
 ):
     # Read the target once, right after routing (no await in between), and keep its
     # port reserved until the response is finished so no other start can take it.
@@ -141,7 +143,15 @@ async def _forward(
             log_exchange(error_response.status_code, _json_response_body(error_response), error)
             return error_response
 
-        def error_status_response(status_code: int, body: bytes) -> JSONResponse:
+        def error_status_response(status_code: int, body: bytes, content_type: str | None) -> Response:
+            if raw_errors:
+                # Return the backend's error unchanged (status, Content-Type and body).
+                log_exchange(status_code, decode_response_body(body, content_type), "backend_error_response")
+                return Response(
+                    content=body,
+                    status_code=status_code,
+                    headers={"content-type": content_type} if content_type else None,
+                )
             error_response = backend_error_response(status_code, body)
             log_exchange(error_response.status_code, _json_response_body(error_response), "backend_error_response")
             return error_response
@@ -154,7 +164,11 @@ async def _forward(
                 return connection_error_response(exc)
 
             if response.status_code >= 400:
-                return error_status_response(response.status_code, response.content)
+                return error_status_response(
+                    response.status_code,
+                    response.content,
+                    response.headers.get("content-type"),
+                )
             try:
                 response_json = response.json()
             except json.JSONDecodeError:
@@ -196,7 +210,11 @@ async def _forward(
             body = await backend_response.aread()
             await backend_response.aclose()
             await client.aclose()
-            return error_status_response(backend_response.status_code, body)
+            return error_status_response(
+                backend_response.status_code,
+                body,
+                backend_response.headers.get("content-type"),
+            )
 
         media_type = backend_response.headers.get("content-type", "text/event-stream")
 
@@ -215,11 +233,10 @@ async def _forward(
                 raise
             finally:
                 try:
-                    log_exchange(
-                        backend_response.status_code,
-                        decode_response_body(b"".join(chunks), media_type),
-                        stream_error,
-                    )
+                    decoded = decode_response_body(b"".join(chunks), media_type, endpoint)
+                    if stream_error is None:
+                        stream_error = stream_log_error(decoded, media_type)
+                    log_exchange(backend_response.status_code, decoded, stream_error)
                     await backend_response.aclose()
                     await client.aclose()
                 finally:
@@ -237,10 +254,14 @@ async def _forward(
 
 
 @router.post("/v1/chat/completions", response_model=None)
-async def chat_completions(request: Request, authorization: str | None = Header(default=None)):
+async def chat_completions(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+):
     request_id = str(uuid.uuid4())
     started_at = time.time()
-    payload, error = await _read_json_object(request, authorization)
+    payload, error = await _read_json_object(request, authorization, x_api_key)
     if error:
         return error
 
@@ -274,10 +295,14 @@ async def chat_completions(request: Request, authorization: str | None = Header(
 
 
 @router.post("/v1/embeddings", response_model=None)
-async def embeddings(request: Request, authorization: str | None = Header(default=None)):
+async def embeddings(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+):
     request_id = str(uuid.uuid4())
     started_at = time.time()
-    payload, error = await _read_json_object(request, authorization)
+    payload, error = await _read_json_object(request, authorization, x_api_key)
     if error:
         return error
     if "dimensions" in payload:
@@ -314,9 +339,73 @@ async def embeddings(request: Request, authorization: str | None = Header(defaul
     )
 
 
+async def _forward_unchanged(
+    request: Request,
+    authorization: str | None,
+    x_api_key: str | None,
+    endpoint: str,
+):
+    """Route by model and pass the body through as-is (no max_tokens, no grammar handling)."""
+    request_id = str(uuid.uuid4())
+    started_at = time.time()
+    payload, error = await _read_json_object(request, authorization, x_api_key)
+    if error:
+        return error
+    instance, route_error = await registry.backend_for_request(payload.get("model"), purpose="chat")
+    if route_error:
+        return route_error
+    if instance is None:
+        return openai_error_response(
+            "No backend selected",
+            status_code=503,
+            error_type="backend_connection_error",
+            code="backend_unavailable",
+        )
+    payload["model"] = instance.model_id
+    return await _forward(
+        request,
+        instance,
+        payload,
+        endpoint=endpoint,
+        request_id=request_id,
+        started_at=started_at,
+        raw_errors=True,
+    )
+
+
+@router.post("/v1/messages", response_model=None)
+async def messages(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+):
+    return await _forward_unchanged(request, authorization, x_api_key, "/v1/messages")
+
+
+@router.post("/v1/messages/count_tokens", response_model=None)
+async def messages_count_tokens(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+):
+    return await _forward_unchanged(request, authorization, x_api_key, "/v1/messages/count_tokens")
+
+
+@router.post("/v1/responses", response_model=None)
+async def create_response(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+):
+    return await _forward_unchanged(request, authorization, x_api_key, "/v1/responses")
+
+
 @router.get("/v1/models")
-async def v1_models(authorization: str | None = Header(default=None)) -> JSONResponse:
-    auth_error = require_auth(authorization)
+async def v1_models(
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+) -> JSONResponse:
+    auth_error = require_auth(authorization, x_api_key)
     if auth_error:
         return auth_error
     data = [

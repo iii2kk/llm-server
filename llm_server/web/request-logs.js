@@ -265,11 +265,20 @@ function formatTimestamp(value) {
 function shortEndpoint(endpoint) {
   if (endpoint === '/v1/chat/completions') return 'chat';
   if (endpoint === '/v1/embeddings') return 'embeddings';
+  if (endpoint === '/v1/messages') return 'messages';
+  if (endpoint === '/v1/messages/count_tokens') return 'count_tokens';
+  if (endpoint === '/v1/responses') return 'responses';
   return endpoint || '-';
 }
 
 function requestSummary(record) {
   const request = record.request || {};
+  if (record.endpoint === '/v1/responses' && Array.isArray(request.input)) {
+    // Responses API input: a list of items, the conversational ones carrying `content`.
+    const items = request.input.filter((item) => item && typeof item === 'object' && hasOwn(item, 'content'));
+    const item = [...items].reverse().find((entry) => entry.role === 'user') || items.at(-1);
+    if (item) return compactText(messageContentText(item.content), 260);
+  }
   if (Array.isArray(request.messages)) {
     const message = [...request.messages].reverse().find((item) => item?.role === 'user') || request.messages.at(-1);
     return compactText(messageContentText(message?.content), 260);
@@ -289,6 +298,12 @@ function responseSummary(record) {
   const message = choice?.message || choice?.delta || {};
   const content = message.content || message.reasoning_content || choice?.text;
   if (content) return compactText(valueText(content), 260);
+  const blocks = anthropicContentBlocks(body);
+  const outputText = firstNonEmpty(blocks.text, blocks.thinking, responsesOutputText(body), body.output_text);
+  if (outputText) return compactText(outputText, 260);
+  if (blocks.toolUses.length) {
+    return compactText(`tool_use: ${blocks.toolUses.map((block) => block.name || 'tool').join(', ')}`, 260);
+  }
   if (Array.isArray(body.data)) {
     const first = body.data[0] || {};
     const embedding = first.embedding;
@@ -313,6 +328,7 @@ function messageContentText(content) {
     return content.map((part) => {
       if (typeof part === 'string') return part;
       if (part?.type === 'text') return part.text || '';
+      if (typeof part?.text === 'string') return part.text;
       if (part?.type === 'image_url') return '[image]';
       if (part?.type === 'input_audio') return '[audio]';
       return valueText(part);
@@ -432,19 +448,22 @@ function responseBodyView(body, statusCode, recordError = '') {
   const usage = body.usage;
   const choice = Array.isArray(body.choices) ? body.choices[0] : null;
   const message = choice?.message || choice?.delta || {};
+  const blocks = anthropicContentBlocks(body);
   const content = firstNonEmpty(
     messageContentDetailText(message.content),
     messageContentDetailText(choice?.text),
-    messageContentDetailText(body.content),
+    Array.isArray(body.content) ? blocks.text : messageContentDetailText(body.content),
+    responsesOutputText(body),
     messageContentDetailText(body.output_text),
   );
   const reasoning = firstNonEmpty(
     messageContentDetailText(message.reasoning_content),
     messageContentDetailText(choice?.reasoning_content),
     messageContentDetailText(message.reasoning),
+    blocks.thinking,
     messageContentDetailText(body.reasoning),
   );
-  const toolCalls = responseToolCalls(message, choice);
+  const toolCalls = [...responseToolCalls(message, choice), ...blocks.toolUses];
   const embedding = responseEmbeddingSummary(body);
   const finishReason = choice?.finish_reason || message.finish_reason || '-';
   const metrics = [
@@ -453,8 +472,15 @@ function responseBodyView(body, statusCode, recordError = '') {
   ];
   if (choice) metrics.push(['Finish', finishReason]);
   if (usage && typeof usage === 'object') {
-    metrics.push(['Prompt', String(usage.prompt_tokens ?? '-')]);
-    metrics.push(['Completion', String(usage.completion_tokens ?? '-')]);
+    if (usage.prompt_tokens == null && usage.completion_tokens == null
+        && (usage.input_tokens != null || usage.output_tokens != null)) {
+      // Anthropic Messages and OpenAI Responses report input/output tokens.
+      metrics.push(['Input', String(usage.input_tokens ?? '-')]);
+      metrics.push(['Output', String(usage.output_tokens ?? '-')]);
+    } else {
+      metrics.push(['Prompt', String(usage.prompt_tokens ?? '-')]);
+      metrics.push(['Completion', String(usage.completion_tokens ?? '-')]);
+    }
     metrics.push(['Total', String(usage.total_tokens ?? '-')]);
   }
   if (embedding) {
@@ -556,7 +582,7 @@ function responseToolCalls(message, choice) {
 
 function formatToolCall(call) {
   const fn = call.function || call;
-  const args = fn.arguments ?? call.arguments;
+  const args = fn.arguments ?? call.arguments ?? call.input;
   let parsedArgs = args;
   if (typeof args === 'string') {
     parsedArgs = parseJsonText(args) ?? args;
@@ -583,6 +609,24 @@ function responseEmbeddingSummary(body) {
     dimensions,
     preview,
   };
+}
+
+function anthropicContentBlocks(body) {
+  const blocks = Array.isArray(body?.content) ? body.content : [];
+  return {
+    text: blocks.filter((block) => block?.type === 'text').map((block) => block.text || '').join('\n'),
+    thinking: blocks.filter((block) => block?.type === 'thinking').map((block) => block.thinking || '').join('\n'),
+    toolUses: blocks.filter((block) => block?.type === 'tool_use'),
+  };
+}
+
+function responsesOutputText(body) {
+  if (!Array.isArray(body?.output)) return '';
+  return body.output
+    .flatMap((item) => (Array.isArray(item?.content) ? item.content : []))
+    .filter((part) => part?.type === 'output_text')
+    .map((part) => part.text || '')
+    .join('\n');
 }
 
 function messageContentDetailText(content) {
