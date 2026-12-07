@@ -1732,6 +1732,46 @@ class EngineProcessTests(FakeProcessTestCase):
         self.assertIn(b"[DONE]", b"".join(chunks))
         self.assertEqual(self.registry._held_ports, {})
 
+    async def test_stream_cleanup_when_client_is_gone_before_first_chunk(self) -> None:
+        self.add_fake_engine("engine-a")
+        opened: list[tuple[httpx.AsyncClient, httpx.Response]] = []
+        original_send = httpx.AsyncClient.send
+
+        async def recording_send(client, request, *args, **kwargs):
+            response = await original_send(client, request, *args, **kwargs)
+            if request.url.path == "/v1/chat/completions":
+                opened.append((client, response))
+            return response
+
+        with patch.object(httpx.AsyncClient, "send", recording_send):
+            response = await server.chat_completions(
+                make_request(
+                    "/v1/chat/completions",
+                    {"model": "engine-a", "messages": [], "stream": True, "fake_delay": 0.5, "fake_tag": "gone"},
+                ),
+                None,
+            )
+        self.assertEqual(self.registry._held_ports, {self.registry.instances["engine-a"].port: 1})
+
+        async def receive() -> dict:
+            await asyncio.sleep(3600)
+            return {"type": "http.disconnect"}
+
+        async def failing_send(message: dict) -> None:
+            raise OSError("client went away")
+
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"}}
+        with self.assertRaises(Exception):
+            await response(scope, receive, failing_send)
+
+        self.assertEqual(self.registry._held_ports, {})
+        self.assertEqual(len(opened), 1)
+        client, backend_response = opened[0]
+        self.assertTrue(backend_response.is_closed)
+        self.assertTrue(client.is_closed)
+        records = read_request_logs(log_dir=self.request_logger.log_dir)["records"]
+        self.assertEqual(records[0]["record"]["error"], "client_disconnected")
+
     async def test_admin_api_resolution_errors_do_not_stop_models(self) -> None:
         self.add_fake_engine("engine-a")
         instance = await self.start_ready("engine-a")

@@ -5,7 +5,7 @@ import copy
 import json
 import time
 import uuid
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 import httpx
 from fastapi import APIRouter, Header, Request
@@ -63,6 +63,24 @@ def _log_exchange(
         stream=stream,
         error=error,
     )
+
+
+class _ForwardedStreamResponse(StreamingResponse):
+    """StreamingResponse that always runs on_close, even if the body was never iterated.
+
+    Starlette sends the response start before iterating the body; if that send fails
+    (client already gone), the generator never starts and its finally never runs.
+    """
+
+    def __init__(self, content: Any, *, on_close: Callable[[], Awaitable[None]], **kwargs: Any) -> None:
+        super().__init__(content, **kwargs)
+        self._on_close = on_close
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._on_close()
 
 
 async def _read_json_object(
@@ -217,9 +235,26 @@ async def _forward(
             )
 
         media_type = backend_response.headers.get("content-type", "text/event-stream")
+        chunks: list[bytes] = []
+        finished = False
+
+        async def finish_stream(stream_error: str | None) -> None:
+            # Runs once, from the generator or from the response wrapper, whichever ends first.
+            nonlocal finished
+            if finished:
+                return
+            finished = True
+            registry.release_port(port)
+            decoded = decode_response_body(b"".join(chunks), media_type, endpoint)
+            if stream_error is None:
+                stream_error = stream_log_error(decoded, media_type)
+            log_exchange(backend_response.status_code, decoded, stream_error)
+            try:
+                await backend_response.aclose()
+            finally:
+                await client.aclose()
 
         async def stream_backend() -> Any:
-            chunks: list[bytes] = []
             stream_error: str | None = None
             try:
                 async for chunk in backend_response.aiter_raw():
@@ -232,19 +267,12 @@ async def _forward(
                 stream_error = str(exc)
                 raise
             finally:
-                try:
-                    decoded = decode_response_body(b"".join(chunks), media_type, endpoint)
-                    if stream_error is None:
-                        stream_error = stream_log_error(decoded, media_type)
-                    log_exchange(backend_response.status_code, decoded, stream_error)
-                    await backend_response.aclose()
-                    await client.aclose()
-                finally:
-                    registry.release_port(port)
+                await finish_stream(stream_error)
 
         port_released_by_stream = True
-        return StreamingResponse(
+        return _ForwardedStreamResponse(
             stream_backend(),
+            on_close=lambda: finish_stream("client_disconnected"),
             status_code=backend_response.status_code,
             media_type=media_type,
         )
