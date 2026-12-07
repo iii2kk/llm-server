@@ -17,7 +17,7 @@ import unittest
 from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 from fastapi.responses import JSONResponse
@@ -34,6 +34,22 @@ from llm_server.request_logs import (
     request_log_options,
     stream_log_error,
 )
+
+
+@contextlib.contextmanager
+def isolated_lifespan():
+    """Run the app lifespan (TestClient as a context manager) without touching this machine.
+
+    The real lifespan loads MODEL_STARTUP_FILE (which can start llama-server), deletes
+    expired request logs, and stops the global registry's instances on exit.
+    """
+    with (
+        patch("llm_server.app.autoload_startup_profile", AsyncMock()),
+        patch("llm_server.app.request_logger", Mock()),
+        patch("llm_server.app.registry", SimpleNamespace(stop_all=AsyncMock())),
+        patch("llm_server.openai_api.request_logger", Mock()),
+    ):
+        yield
 
 
 class EnvironmentTests(unittest.TestCase):
@@ -737,7 +753,7 @@ class RoutingTests(unittest.IsolatedAsyncioTestCase):
 
 class EmbeddingsApiTests(unittest.TestCase):
     def test_dimensions_is_rejected(self) -> None:
-        with TestClient(server.app) as client:
+        with isolated_lifespan(), TestClient(server.app) as client:
             response = client.post("/v1/embeddings", json={"input": "hello", "dimensions": 128})
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["error"]["code"], "unsupported_parameter")
@@ -773,6 +789,7 @@ class EmbeddingsApiTests(unittest.TestCase):
                 AsyncMock(return_value=(instance, None)),
             ),
             patch.object(server.httpx, "AsyncClient", return_value=FakeClient()),
+            isolated_lifespan(),
             TestClient(server.app) as client,
         ):
             response = client.post(
@@ -813,6 +830,7 @@ class EmbeddingsApiTests(unittest.TestCase):
                     AsyncMock(return_value=(instance, None)),
                 ),
                 patch.object(server.httpx, "AsyncClient", return_value=FakeClient()),
+                isolated_lifespan(),
                 patch("llm_server.openai_api.request_logger", request_logger),
                 TestClient(server.app) as client,
             ):
@@ -976,7 +994,7 @@ class RequestResponseLoggerTests(unittest.TestCase):
 
 class WebUiTests(unittest.TestCase):
     def test_ui_and_static_assets_are_served(self) -> None:
-        with TestClient(server.app) as client:
+        with isolated_lifespan(), TestClient(server.app) as client:
             index = client.get("/")
             request_logs = client.get("/request-logs")
             stylesheet = client.get("/static/app.css")
