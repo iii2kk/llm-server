@@ -9,11 +9,14 @@ Per-request behaviour is selected with extra keys in the JSON body:
   fake_stream: "ok" | "error" | "error_first" | "error_no_key" | "truncate"
   fake_delay:  seconds to wait after the first SSE event
   fake_plain_404: true to answer with a plain-text 404
+  fake_cut_error: true to send a 500 header and close in the middle of the body
+  fake_gzip: true to send the SSE stream gzip-compressed (Content-Encoding: gzip)
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 import subprocess
@@ -239,6 +242,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(404, b"Not Found: fake engine does not support this path", "text/plain; charset=utf-8")
             return
 
+        if payload.get("fake_cut_error"):
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            self.wfile.write(b'{"error": {"message": "cut')
+            self.wfile.flush()
+            self.close_connection = True
+            return
+
         if not payload.get("stream"):
             self.send_json(
                 200,
@@ -258,6 +271,15 @@ class Handler(BaseHTTPRequestHandler):
             events = responses_events(variant)
         else:
             events = chat_events(variant)
+        if payload.get("fake_gzip"):
+            body = gzip.compress(b"".join(events))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Connection", "close")

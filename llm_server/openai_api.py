@@ -225,9 +225,15 @@ async def _forward(
             return connection_error_response(exc)
 
         if backend_response.status_code >= 400:
-            body = await backend_response.aread()
-            await backend_response.aclose()
-            await client.aclose()
+            try:
+                body = await backend_response.aread()
+            except httpx.HTTPError as exc:
+                return connection_error_response(exc)
+            finally:
+                try:
+                    await backend_response.aclose()
+                finally:
+                    await client.aclose()
             return error_status_response(
                 backend_response.status_code,
                 body,
@@ -257,7 +263,9 @@ async def _forward(
         async def stream_backend() -> Any:
             stream_error: str | None = None
             try:
-                async for chunk in backend_response.aiter_raw():
+                # aiter_bytes() undoes Content-Encoding (httpx asks for gzip); the
+                # response sent downstream carries no Content-Encoding header.
+                async for chunk in backend_response.aiter_bytes():
                     chunks.append(chunk)
                     yield chunk
             except asyncio.CancelledError:

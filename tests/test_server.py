@@ -2105,6 +2105,32 @@ class PassThroughApiTests(FakeProcessTestCase):
         self.assertEqual(response_json(response)["error"]["code"], "backend_error")
         self.assertIn("Not Found", response_json(response)["error"]["message"])
 
+    async def test_stream_error_status_cut_mid_body(self) -> None:
+        self.add_fake_engine("engine-a")
+        response = await self.post(
+            "/v1/chat/completions",
+            {"model": "engine-a", "messages": [], "stream": True, "fake_cut_error": True, "fake_tag": "cut"},
+        )
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response_json(response)["error"]["code"], "backend_error")
+        self.assertEqual(self.log_record("cut")["status"], "error")
+        self.assertEqual(self.registry._held_ports, {})
+
+    async def test_compressed_stream_is_relayed_decoded(self) -> None:
+        self.add_fake_engine("engine-a")
+        response = await self.post(
+            "/v1/chat/completions",
+            {"model": "engine-a", "messages": [], "stream": True, "fake_gzip": True, "fake_tag": "gzip"},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn("content-encoding", response.headers)
+        received = await self.read_body(response)
+        self.assertTrue(received.startswith(b"data: "), received[:40])
+        self.assertIn(b"[DONE]", received)
+        record = self.log_record("gzip")
+        self.assertEqual(record["status"], "success")
+        self.assertEqual(record["response"]["body"]["choices"][0]["message"]["content"], "Hello")
+
     async def test_stream_failures_and_truncation_are_logged(self) -> None:
         self.add_fake_engine("engine-a")
         cases = [
